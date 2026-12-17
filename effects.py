@@ -185,12 +185,6 @@ class ButterflyParticleSystem:
         self._color[i] = color
         self._count += 1
 
-    def _fade(self, i):
-        age, life = float(self._age[i]), float(self._life[i])
-        fade_in = min(age / config.BUTTERFLY_FADE_IN, 1.0)
-        t = min(max((life - age) / config.BUTTERFLY_FADE_OUT, 0.0), 1.0)
-        return fade_in * t * t * (3.0 - 2.0 * t)
-
     def draw(self, frame):
         """Kelebekleri karenin üzerine, her biri kendi ROI'sinde uint8 harmanlamayla çizer."""
         n = self._count
@@ -311,7 +305,6 @@ class CrystalSwarm:
         self.orbit_phase = rng.uniform(0, TAU, n).astype(np.float32)
         self.orbit_w = (rng.uniform(1.2, 2.4, n) * rng.choice([-1.0, 1.0], n)).astype(np.float32)
         self.tint = np.arange(n) % 3
-        self.trail = np.zeros((n, config.ORB_CRYSTAL_TRAIL, 2), np.float32)
         # Kırık cam geometrisi: 4-6 köşe, 2-3 üçgen/dörtgen faset
         self.nv = rng.integers(4, 7, n)
         self.sides = self.nv
@@ -341,6 +334,8 @@ class CrystalSwarm:
         self.d_phase = rng.uniform(0, TAU, m).astype(np.float32)
         self.d_depth = rng.uniform(0.3, 1.0, m).astype(np.float32)
         self.d_col = np.arange(m) % 4  # primary, secondary, accent, specular
+        # Kameraya en yakın birkaç toz: net katmanda küçük parlak çekirdek alır
+        self._d_near = np.argsort(-self.d_depth)[:config.CRYSTAL_DUST_CORES]
         # Ön plan bulanık kristaller
         f = config.CRYSTAL_FG_COUNT
         lo, hi = config.CRYSTAL_FG_SIZE
@@ -372,7 +367,6 @@ class CrystalSwarm:
         self._t_vel = np.zeros((n_all, 2), np.float32)
         self._t_kick = 0.0
         self._t_bass = 0.0
-        self._t_beat = False
         self._z = np.zeros(n_all, np.float32)
         self._vscale = np.ones(n_all, np.float32)  # boyut çarpanı (derinlik): [kristal | toz | ön plan]
         self._vbright = np.ones(n_all, np.float32)  # parlaklık çarpanı (derinlik)
@@ -398,7 +392,6 @@ class CrystalSwarm:
         self._dlaunch = 0.0
         self._cool = 0.0
         self._time = 0.0
-        self._prev_beat = False
 
     # ---- Tema ----
 
@@ -439,7 +432,6 @@ class CrystalSwarm:
         speed = self._rng.uniform(lo, hi, self.n) * s
         self.pos[:] = o + np.stack([np.cos(theta), np.sin(theta)], 1) * 6.0
         self.vel[:] = np.stack([np.cos(theta) * speed, np.sin(theta) * speed], 1)
-        self.trail[:] = self.pos[:, None, :]
         m = len(self.d_pos)
         td = self._rng.uniform(0, TAU, m)
         sd = self._rng.uniform(lo, hi, m) * s * (0.6 + 0.6 * self.d_depth)
@@ -518,7 +510,7 @@ class CrystalSwarm:
         x = np.clip(x, 0.0, 1.0)
         return x * x * (3.0 - 2.0 * x)
 
-    def _update_tornado(self, dt, target, frame_size, bass, beat, hand_vel=None, top=None):
+    def _update_tornado(self, dt, target, frame_size, bass, new_beat, hand_vel=None, top=None):
         cfg = config
         if target is not None:
             self._anchor += (np.asarray(target, np.float32) - self._anchor) * (1.0 - math.exp(-dt / cfg.ORB_VORTEX_ANCHOR_TAU))
@@ -538,11 +530,11 @@ class CrystalSwarm:
         # Tek el S-eğrisi: üst katmanlar tabana yay gecikmesiyle gelir
         self._lagB += (self._anchor - self._lagB) * (1.0 - math.exp(-dt / cfg.ORB_VORTEX_LAG_TAU))
         self._bend = (self._lagB - self._anchor) * cfg.ORB_VORTEX_BEND
-        # Müzik: bas vuruşu -> tabandan tepeye parlama dalgası + anlık dönüş artışı
-        if beat and not self._t_beat:
+        # Müzik: yeni bas vuruşu (beat_id değişimi, kare başına en çok bir kez) ->
+        # tabandan tepeye parlama dalgası + anlık dönüş artışı
+        if new_beat:
             self._t_kick = 1.0
             self._wave_t = 0.0
-        self._t_beat = beat
         self._t_kick *= math.exp(-dt / 0.15)
         if self._wave_t is not None:
             self._wave_t += dt
@@ -635,6 +627,21 @@ class CrystalSwarm:
         self.f_vel += (mean_v * 1.5 + self.f_drift - self.f_vel) * (1.0 - math.exp(-1.6 * dt))
         self.f_pos += self.f_vel * dt
         self.f_angle += self.f_spin * dt
+        # Paralaks zarfı: ön plan parçaları sürü merkezinden CRYSTAL_FG_TETHER'den fazla
+        # uzaklaşırsa yumuşak yayla geri çekilir; çizim ROI'si kompakt kalır.
+        tether = config.CRYSTAL_FG_TETHER * s
+        off = self.f_pos - anchor
+        dist = np.sqrt((off ** 2).sum(1)) + 1e-3
+        out = dist > tether
+        if out.any():
+            unit = off[out] / dist[out][:, None]
+            excess = (dist[out] - tether)[:, None]
+            self.f_vel[out] -= unit * excess * (12.0 * dt)
+            radial = (self.f_vel[out] * unit).sum(1, keepdims=True)
+            self.f_vel[out] -= unit * np.maximum(radial, 0.0) * (1.0 - math.exp(-6.0 * dt))
+            self.f_drift[out] -= unit * np.maximum((self.f_drift[out] * unit).sum(1, keepdims=True), 0.0)
+            hard = tether * 1.25  # sert sınır: ROI hiçbir koşulda zarfın çok dışına taşmaz
+            self.f_pos[out] = anchor + unit * np.minimum(dist[out], hard)[:, None]
         for axis, limit in ((0, w), (1, h)):
             low, high = self.f_pos[:, axis] < 0, self.f_pos[:, axis] > limit
             self.f_vel[low, axis] = np.abs(self.f_vel[low, axis])
@@ -643,17 +650,19 @@ class CrystalSwarm:
             self.f_drift[high, axis] = -np.abs(self.f_drift[high, axis])
             np.clip(self.f_pos[:, axis], 0, limit, out=self.f_pos[:, axis])
 
-    def update(self, dt, target, hand_vel, frame_size, bass=0.0, beat=False, gather_point=None, top_point=None):
-        """target: elin yönlendirme noktası (None: el yok). hand_vel: (vx, vy) px/sn."""
+    def update(self, dt, target, hand_vel, frame_size, bass=0.0, new_beat=False, gather_point=None, top_point=None):
+        """target: elin yönlendirme noktası (None: el yok). hand_vel: (vx, vy) px/sn.
+
+        new_beat: bu adımda yeni bir bas vuruşu var mı (LightOrbSystem beat_id değişiminden
+        üretir; aynı vuruş için yalnızca bir kez True gelir).
+        """
         if not self.active:
             return
         dt = min(max(dt, 0.0), 0.1)
         self._time += dt
         self._pal += (self._theme_target() - self._pal) * (1.0 - math.exp(-config.CRYSTAL_THEME_EMA * dt))
-        self.trail[:, 1:] = self.trail[:, :-1]
-        self.trail[:, 0] = self.pos
         if self.tornado and not self.gathering:
-            self._update_tornado(dt, target, frame_size, bass, beat, hand_vel, top_point)
+            self._update_tornado(dt, target, frame_size, bass, new_beat, hand_vel, top_point)
             return
         relax = 1.0 - math.exp(-dt / 0.1)
         self._vfront[:] = True
@@ -709,11 +718,10 @@ class CrystalSwarm:
         acc += (diff / dist[..., None] * push[..., None]).sum(1) * 900.0 * s
 
         center = self.pos.mean(axis=0)
-        if beat and not self._prev_beat:  # bas vuruşu: hafif dışa titreşim
+        if new_beat:  # yeni bas vuruşu: hafif dışa titreşim
             out = self.pos - center
             norm = np.sqrt((out ** 2).sum(1))[:, None] + 1e-3
             self.vel += out / norm * 140.0 * s
-        self._prev_beat = beat
 
         self.vel += acc * dt
         self.vel *= math.exp(-damping * dt)
@@ -769,6 +777,28 @@ class CrystalSwarm:
 
     # ---- Çizim ----
 
+    def _draw_dust_cores(self, layer, offs, dust_cols, d_sc, d_br):
+        """Kameraya en yakın birkaç toza net katmanda küçük parlak çekirdek ekler.
+
+        Sürü merkezine yakın çekirdekler söner: tozlar merkezde toplandığında (toplanma, patlama
+        başı) çekirdekler üst üste binip beyaz bir leke oluşturmaz.
+        """
+        near = self._d_near
+        if len(near) == 0:
+            return
+        s = config.UI_SCALE
+        pos = self.d_pos[near]
+        center = self.pos.mean(axis=0)
+        dist = np.sqrt(((pos - center) ** 2).sum(1))
+        fade = self._smooth((dist - 18.0 * s) / (70.0 * s)) * self.d_depth[near] * d_br[near]
+        cols = np.clip(dust_cols[self.d_col[near]] * (config.CRYSTAL_DUST_CORE_GAIN * fade)[:, None], 0, 255)
+        p8 = np.round((pos - offs) * 8.0).astype(np.int32).tolist()
+        rad = np.maximum(np.round(self.d_size[near] * d_sc[near] * 0.55 * 8.0), 8).astype(np.int32).tolist()
+        cols = cols.tolist()
+        for i in range(len(near)):
+            if fade[i] > 0.03:
+                cv2.circle(layer, tuple(p8[i]), rad[i], cols[i], -1, cv2.LINE_AA, 3)
+
     def draw(self, frame, color=None, k=1.0, audio=None):
         """Üç katmanlı holografik cam çizimi. `color` yalnızca eski imza uyumu içindir (palet temadan gelir)."""
         if not self.active or k < 0.02:
@@ -821,8 +851,15 @@ class CrystalSwarm:
             cv2.circle(small, tuple(q[i]), rads[i], gt[i], -1)
         dust_cols = np.stack([P, S, A, SP], 0) * (gain * 1.3)
         dq = ((self.d_pos - offs) / scale).astype(np.int32).tolist()
-        dr = np.maximum(1, np.round(self.d_size * d_sc * (1.0 + 0.5 * bass) / 2.4)).astype(np.int32).tolist()
-        dc = np.clip(dust_cols[self.d_col] * d_br[:, None], 0, 255).tolist()
+        # 1/4 ölçekte yarıçap: eski /2.4 bölücüsü çoğu tozu 1 px'e indirip blur'da kaybediyordu
+        d_rad = self.d_size * d_sc * (1.0 + 0.5 * bass) / config.CRYSTAL_DUST_DIVISOR
+        dr = np.maximum(1, np.round(d_rad)).astype(np.int32)
+        # Küçük noktalar blur'da enerjisini yayıp silikleşir: yarıçapı küçük olan daha parlak çizilir
+        # (blur maliyeti aynı kalır). Kazanç sınırlı tutulur, üst üste binen tozlar beyaza patlamasın.
+        boost = np.clip(config.CRYSTAL_DUST_BOOST / (dr + 0.6), 1.0, config.CRYSTAL_DUST_BOOST)
+        dust_rgb = dust_cols[self.d_col] * (d_br * boost)[:, None]
+        dc = np.clip(dust_rgb, 0, 255).tolist()
+        dr = dr.tolist()
         for i in range(len(dq)):
             cv2.circle(small, tuple(dq[i]), dr[i], dc[i], -1)
         # Ön plan: dolgu + zıt yönlü iki renkli kenar (1/4 ölçekte 1 px = 4 px kayma)
@@ -843,6 +880,7 @@ class CrystalSwarm:
             self._draw_ribbons(small, offs, scale, gain, P, S, A)
         small = cv2.GaussianBlur(small, (7, 7), 1.6)
         layer = cv2.resize(small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_LINEAR)
+        self._draw_dust_cores(layer, offs, dust_cols, d_sc, d_br)
 
         # --- Katman 2 (tam çözünürlük): net kırık cam parçaları ---
         ca, sa = np.cos(self.angle), np.sin(self.angle)
@@ -870,7 +908,6 @@ class CrystalSwarm:
         off8 = np.round(dirs * cp).astype(np.int32)
         nv = self.nv
         front = self._vfront[:nn]
-        spec_ok = None
         for grp, dim in ((~front, 0.62), (front, 1.0)):  # arka yüzdekiler soluk, ön yüzdekiler tam parlak
             ids = np.nonzero(grp)[0].tolist()
             if not ids:
@@ -968,7 +1005,8 @@ class LightOrbSystem:
         self._vortex_time = 0.0
         self._vortex_hand = None
         self._gather_hand = None
-        self._swarm_audio = (0.0, False)
+        self._swarm_audio = (0.0, False)  # (bas, yeni vuruş): set_audio doldurur, update tüketir
+        self._swarm_beat_id = None  # fiziğin gördüğü son beat_id
         self._audio_live = False
         self._audio_cool = 0.0
         self._audio_beat_id = None
@@ -998,11 +1036,21 @@ class LightOrbSystem:
         self.crystals.lively = lively
         self._audio_cool = max(self._audio_cool - max(dt, 0.0), 0.0)
         if audio is None or not audio.available:
+            # M kapandı / ses yok: kristal fiziği aynı karede nötre döner.
             self._audio_live = False
             self._audio_beat_id = None
+            self._swarm_beat_id = None
+            self._swarm_audio = (0.0, False)
             return
         self._audio_live = True
         beat_id = audio.beat_id
+        # Kristal/hortum fiziği: aynı karenin sesi update()'ten önce burada hazırlanır (draw'a
+        # bağlı değil). Yeni vuruş yalnızca beat_id değişince üretilir ve update tüketene kadar
+        # bekler; aynı beat_id ile tekrar tetiklenmez, SWARM <-> TORNADO geçişinde kaybolmaz.
+        pending = self._swarm_audio[1]
+        new_beat = self._swarm_beat_id is not None and beat_id != self._swarm_beat_id
+        self._swarm_beat_id = beat_id
+        self._swarm_audio = (float(audio.bass), bool(pending or new_beat))
         fresh = self._audio_beat_id is not None and beat_id != self._audio_beat_id
         self._audio_beat_id = beat_id
         if fresh and self.enabled and self._audio_cool <= 0.0 and self.state is not OrbState.OFF:
@@ -1121,6 +1169,8 @@ class LightOrbSystem:
                 self._update_swarm(dt, hands, frame_size)
             else:
                 self._update_flying(dt, hands, frame_size)
+        # Yeni vuruş bu adımda tüketildi (sürü yoksa da atılır: sonradan geç tetiklenmesin).
+        self._swarm_audio = (self._swarm_audio[0], False)
         self._update_portal(dt)
         goal = 1.0 if self.state is not OrbState.OFF else 0.0
         self.intensity += (goal - self.intensity) * (1.0 - math.exp(-config.ORB_FADE_HZ * dt))
@@ -1289,12 +1339,12 @@ class LightOrbSystem:
 
     def _update_swarm(self, dt, hands, frame_size):
         crystals = self.crystals
-        bass, beat = self._swarm_audio
+        bass, new_beat = self._swarm_audio
         gather_point = None
         if crystals.gathering:
             hand = next((h for h in hands if h.hand_id == self._gather_hand), None)
             gather_point = hand.center if hand is not None else None
-            crystals.update(dt, None, (0.0, 0.0), frame_size, bass, beat, gather_point)
+            crystals.update(dt, None, (0.0, 0.0), frame_size, bass, new_beat, gather_point)
             self.pos = crystals.centroid
             if crystals.gather_done:
                 at = crystals._gather_to
@@ -1325,7 +1375,7 @@ class LightOrbSystem:
         else:
             self._swarm_fist = 0.0
         target, velocity = self._guide(hands)
-        crystals.update(dt, target, velocity, frame_size, bass, beat)
+        crystals.update(dt, target, velocity, frame_size, bass, new_beat)
         self.pos = crystals.centroid
 
     def _start_tornado(self, hand):
@@ -1337,7 +1387,7 @@ class LightOrbSystem:
 
     def _update_tornado(self, dt, hands, frame_size, fist):
         crystals = self.crystals
-        bass, beat = self._swarm_audio
+        bass, new_beat = self._swarm_audio
         if fist is not None:  # FIST 0.35 sn: mevcut toplanma yolu -> HELD
             self._swarm_fist += dt
             if self._swarm_fist >= config.ORB_CRYSTAL_GATHER_FIST_SECONDS:
@@ -1372,7 +1422,7 @@ class LightOrbSystem:
         else:
             self._victory_time = 0.0
         crystals.update(dt, hand.center if hand is not None else None,
-                        hand.velocity if hand is not None else (0.0, 0.0), frame_size, bass, beat, None, top)
+                        hand.velocity if hand is not None else (0.0, 0.0), frame_size, bass, new_beat, None, top)
         self.pos = crystals.centroid
 
     def _update_portal_hold(self, dt, hand):
@@ -1445,8 +1495,6 @@ class LightOrbSystem:
             return
         color = tuple(float(c) for c in self._color)
         if self.is_crystal:
-            self._swarm_audio = ((audio.bass, audio.beat) if audio is not None and audio.available
-                                 else (0.0, False))
             self.crystals.draw(frame, color, k, audio)
             if self._ring is not None:
                 self._draw_ring(frame, color)

@@ -25,7 +25,8 @@ TAB = 9
 SELECTED = (0, 255, 255)  # seçili bölge vurgusu
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
-ORB_HINT = "Swipe: throw | Fist: grip | 5 fingers 0.8s: Portal | C: color | L: lock | X: clear | 3: lighting"
+ORB_HINT = ("Swipe: throw | Fist: grip | 5 fingers 0.8s: Portal | Victory: crystals | 5 wide: tornado"
+            " | C: color | L: lock | X: clear | 3: lighting")
 HINT = "Fist 2s:Lantern | 1 hold:Edit region | 2:Mode | Open:Spot | Pinch x2:Region | Open+1:Color | 3:Switch mode | U:Undo"
 PANEL = (24, 24, 24)
 PANEL_ALPHA = 0.65
@@ -209,6 +210,9 @@ def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
         height = px(62)
 
     x, y, radius = px(16), px(16), px(14)
+    # Tüm rozetler açıkken ya da dar karede kapsül sağ kenardan taşmasın (dilim ve köşeler bozulmasın).
+    width = max(min(width, frame.shape[1] - 2 * x), 2 * radius + 2)
+    height = max(min(height, frame.shape[0] - y), 2 * radius + 2)
     area = frame[y:y + height, x:x + width]
     panel = area.copy()
     cv2.rectangle(panel, (radius, 0), (width - radius - 1, height - 1), PANEL, -1)
@@ -429,7 +433,7 @@ def help_lines(orb_mode):
             "Swipe fast toward other hand: throw",
             "Other hand open near orb: catch",
             "Fist: grip orb (hold it)",
-            "5 fingers wide 0.85s: PORTAL form",
+            "5 fingers wide 0.8s: PORTAL form",
             "Fist 0.25s in portal: back to orb",
             "VICTORY 0.35s while holding: CRYSTAL SWARM",
             "Swarm: move hand to steer, swipe to fling",

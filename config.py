@@ -347,7 +347,6 @@ ORB_CRYSTAL_COUNT = 46  # kristal sayısı
 ORB_CRYSTAL_GATHER_FIST_SECONDS = 0.35  # sürüde FIST bu kadar tutulunca kristaller toplanır
 ORB_CRYSTAL_GATHER_SECONDS = 0.30  # manyetik toplanma süresi
 ORB_CRYSTAL_SIZE = (4, 10)  # kristal boyu aralığı, piksel (UI_SCALE ile çarpılır)
-ORB_CRYSTAL_TRAIL = 5  # kristal başına kuyruk noktası
 ORB_CRYSTAL_BURST_SPEED = (450, 900)  # patlama hızı aralığı, piksel/sn
 ORB_CRYSTAL_SWIPE_SPEED = 380 * UI_SCALE  # bu el hızında sürü o yöne fırlar, kenardan seker
 ORB_CRYSTAL_FOLLOW = 55.0  # elin hedef noktasına yay katsayısı
@@ -375,6 +374,11 @@ CRYSTAL_DUST_COUNT = 42  # arka plan bokeh/prizma tozu
 CRYSTAL_DUST_SIZE = (1.5, 4)  # toz noktası boyu, piksel
 CRYSTAL_FG_COUNT = 5  # ön plan bulanık kristal
 CRYSTAL_FG_SIZE = (14, 24)  # ön plan kristal boyu, piksel
+CRYSTAL_FG_TETHER = 240  # ön plan parçalarının serbest sürüde sürü merkezine en çok uzaklığı (paralaks zarfı), piksel
+CRYSTAL_DUST_DIVISOR = 1.8  # toz boyu -> 1/4 katman yarıçapı bölücüsü (küçük: daha iri, seçilir bokeh)
+CRYSTAL_DUST_BOOST = 2.2  # 1/4 katmanda küçük toz noktalarının parlaklık telafisi (üst sınır)
+CRYSTAL_DUST_CORES = 6  # net katmanda parlak çekirdek alan en yakın toz sayısı
+CRYSTAL_DUST_CORE_GAIN = 0.55  # toz çekirdeği parlaklığı (toz renginin oranı)
 
 # Ses tepkili renk (M açıkken): bas vuruşunda top/portal rengi ve kristal teması bir sonrakine geçer
 AUDIO_ORB_COLOR_COOLDOWN = 0.35  # iki renk değişimi arası en az süre, sn

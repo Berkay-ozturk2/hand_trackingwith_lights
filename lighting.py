@@ -419,13 +419,15 @@ class VirtualLightingEngine:
         x, y, color, intensity, *extra = orb
         portal, pulse = extra if extra else (0.0, 0.0)
         # Portalda yarıçap ~210 px'e açılır ve hafif nabız atar; geçiş sırasında iki kernel harmanlanır.
-        small, big = self._orb_kernel, self._orb_portal_kernel
-        if abs(mult - 1.0) > 0.01:  # ses: parlama yarıçapı da nabız atar
-            small, big = (self._scaled_kernel(k, mult) for k in (small, big))
+        scaled = abs(mult - 1.0) > 0.01  # ses: parlama yarıçapı da nabız atar
         intensity *= mult
+        # Yalnızca kullanılacak kernel ölçeklenir (portal 0 ya da 1 iken tek resize).
         if portal < 0.98:
+            small = self._scaled_kernel(self._orb_kernel, mult) if scaled else self._orb_kernel
             self._orb_pass(output, x, y, color, intensity * (1.0 - portal), small)
         if portal > 0.02:
+            big = (self._scaled_kernel(self._orb_portal_kernel, mult) if scaled
+                   else self._orb_portal_kernel)
             self._orb_pass(output, x, y, color, intensity * portal * (1.0 + pulse), big)
 
     @staticmethod

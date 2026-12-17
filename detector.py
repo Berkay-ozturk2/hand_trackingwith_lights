@@ -589,6 +589,7 @@ class GestureStateMachine:
             self._stop_framing()
             self._stop_wheel()
             self._stop_hover()
+            self._stop_toolbar()  # fener sürerken bölge çubuğu düğmeleri ekranda kalmasın
             self._stop_hold()
             self._stop_butterfly()
             self._reset_dimmer_lock()
@@ -918,7 +919,7 @@ class GestureStateMachine:
         if holding:
             self._stop_hover()
         else:
-            holding = self._update_hover(hands, now)
+            holding = self._update_hover(hands, now, frame_size)
         if gesture is Gesture.DIMMER and current:
             hand = next((h for h in hands if h.pose is Gesture.DIMMER), None)
             if hand:
@@ -1061,14 +1062,15 @@ class GestureStateMachine:
         self._stop_framing()
         self._stop_toolbar()
 
-    def _update_hover(self, hands, now):
+    def _update_hover(self, hands, now, frame_size=(config.FRAME_WIDTH, config.FRAME_HEIGHT)):
         """İşaret parmağı bir bölgede (veya boşlukta) sabit durursa Düzenleme Odağı değişir.
 
         - Parmağı kapsayan bölgelerden alanı en küçük olan hedeflenir.
         - Odak kilitlidir: başka bölgenin üstünden geçmek odağı değiştirmez; yalnızca orada
           REGION_SELECT_HOLD_SECONDS sabit kalmak değiştirir. Odaktayken boşlukta sabit
           kalmak odaktan çıkarır (boşlukta halka yalnızca odak varken çıkar).
-        Halka dolarken True döner (dimmer beklemeli).
+        Halka dolarken True döner (dimmer beklemeli). frame_size: (genişlik, yükseklik);
+        sabitlik toleransı kare genişliğine göre ölçeklenir.
         """
         state = self.state
         if self._candidate is not Gesture.DIMMER or len(hands) != 1:
@@ -1088,7 +1090,7 @@ class GestureStateMachine:
             self._stop_hover()  # zaten odaktaki bölgenin içinde: yapılacak bir şey yok
             return False
 
-        tolerance = config.ROI_STILL_TOLERANCE * config.FRAME_WIDTH
+        tolerance = config.ROI_STILL_TOLERANCE * frame_size[0]
         moved = (region is not self._hover_region
                  or self._hover_anchor is None
                  or max(abs(x - self._hover_anchor[0]), abs(y - self._hover_anchor[1])) > tolerance)

@@ -95,6 +95,9 @@ class AudioReactiveAnalyzer:
     def get_state(self):
         """Son ses durumu; kilit beklemez. Veri akmıyorsa sessiz/nötr durum döner."""
         if self._last_feed and time.monotonic() - self._last_feed > _STALL_SECONDS:
+            # WASAPI loopback'te müzik duraklayınca callback susar: eski ham RMS debug
+            # göstergesinde takılı kalmasın.
+            self.rms = 0.0
             return _SILENT
         return self._state
 
@@ -119,6 +122,7 @@ class AudioReactiveAnalyzer:
             self._state = _SILENT
             self._last_feed = 0.0
             self._streaming = False
+            self.rms = 0.0
         if stream is not None:
             threading.Thread(target=self._close, args=(stream,), daemon=True).start()
 
