@@ -1,0 +1,415 @@
+"""Uygulama ayarları."""
+
+from dataclasses import dataclass
+
+# Kamera
+CAMERA_INDEX = 0
+# Çıktı çözünürlüğü. Kamera daha küçük kare verirse büyütülür (açılışta yazılır).
+FRAME_WIDTH = 1280  # 1080p için 1920 x 1080
+FRAME_HEIGHT = 720
+UI_SCALE = FRAME_HEIGHT / 720  # piksel cinsinden ayarlar 720p'ye göre yazılıp bununla ölçeklenir
+DETECT_WIDTH = 960  # el algılamaya giden küçültülmüş kopyanın genişliği
+MIRROR = True
+
+# Sanal kamera (Discord, Zoom, Meet, OBS)
+VIRTUAL_CAM_ENABLED = False  # True: --virtual-cam vermeden de açılışta yayınlar
+VIRTUAL_CAM_FPS = 30
+VIRTUAL_CAM_MIRROR = False  # yayın ayna olmasın; önizleme MIRROR ayarına uyar
+
+# MediaPipe Hands
+MIN_DETECTION_CONFIDENCE = 0.7
+MIN_TRACKING_CONFIDENCE = 0.7
+MAX_NUM_HANDS = 2
+HAND_MODEL_COMPLEXITY = 1  # 0: hızlı; 1: parmak ayrımı daha keskin (ayrı iş parçacığında çalışır)
+
+# El köşeleri ve işaret ucu yumuşatma (yeni değerin ağırlığı)
+EMA_POINTER = 0.5
+
+# Parmak açıklık eşikleri (bilek-orta parmak kökü mesafesine oranla)
+FINGER_EXTEND_MARGIN = 0.15
+THUMB_EXTEND_MARGIN = 0.10
+THUMB_MIN_SPREAD = 0.50
+# Komşu parmak uçları (8-12, 12-16, 16-20) arası ortalama mesafe / el boyu
+FINGERS_TOGETHER_MAX = 0.42  # bunun altı: parmaklar bitişik
+FINGERS_SPREAD_MIN = 0.50  # bunun üstü: parmaklar ayrık (arada tekerlek açık kalır)
+
+# Hareket durum makinesi
+COOLDOWN_SECONDS = 1.2
+
+# Kilit sistemi (Shaka hareketi veya L tuşu)
+START_LOCKED = True
+AUTO_LOCK_SECONDS = 10.0  # kilit açıkken bu süre el görülmezse kilitlenir
+LOCK_COOLDOWN = 1.5  # iki Shaka geçişi arasındaki en kısa süre
+
+# Dimmer: başparmak-işaret ucu oranı PINCH_MIN..PINCH_MAX -> DIMMER_MIN..1.0
+PINCH_MIN = 0.25
+PINCH_MAX = 1.40
+DIMMER_MIN = 0.15
+
+# İki açık el spotu: avuçlar arası mesafe / ortalama el boyu (bilek-orta parmak kökü)
+TWO_HAND_DIST_MIN = 1.5
+TWO_HAND_DIST_MAX = 7.0
+TWO_HAND_SPOT_MIN_RADIUS = 110 * UI_SCALE  # Gaussian sigma, tam kare pikseli
+TWO_HAND_SPOT_MAX_RADIUS = 420 * UI_SCALE
+
+# Kadrajda 2 el varken tek el komutları susar; biri indikten sonra da bu süre kadar
+TWO_HAND_RELEASE_COOLDOWN = 0.8
+
+# Bölge seçimi (iki elle kıskaç)
+PINCH_SELECT_THRESHOLD = 0.35  # başparmak-işaret ucu / el boyu bunun altındaysa kıskaç
+PINCH_INDEX_REACH = 1.15  # işaret ucu bilekten en az bu kadar uzakta (yumrukla karışmasın)
+ROI_HOLD_SECONDS = 0.8  # bölgeyi eklemek (veya hepsini silmek) için tutma süresi
+ROI_STILL_TOLERANCE = 0.03  # "sabit" sayılan en büyük kayma (kare genişliğine oran)
+ROI_MIN_SIZE_RATIO = 0.08  # eller bundan yakınsa bölgeler silinir, bundan dar seçim kaydedilmez
+ROI_FEATHER_SIGMA = 6.0 * UI_SCALE  # kenar yumuşatma, 1/4 maske pikseli
+
+# Bölge düzenleme hedefi
+REGION_SELECT_HOLD_SECONDS = 0.6  # işaret parmağı bölgede (veya boşlukta) bu kadar sabit kalınca odak değişir
+REGION_SELECT_MARGIN = 15 * UI_SCALE  # bölge sınırı toleransı, piksel
+REGION_CLOSE_DWELL_SECONDS = 0.45  # odaktaki bölgenin X düğmesinde bu kadar durunca bölge silinir (tek seferlik)
+REGION_TOGGLE_DWELL_SECONDS = 0.45  # güç düğmesinde bu kadar durunca bölge açılır/kapanır (tek seferlik)
+REGION_WIDGET_COOLDOWN = 0.8  # iki düğme tetiklemesi arası en az bekleme
+REGION_WIDGET_GAP = 6 * UI_SCALE  # iki düğme arası
+REGION_WIDGET_SIZE = 44 * UI_SCALE  # X düğmesi kenarı, piksel
+REGION_WIDGET_INSET = 4 * UI_SCALE  # düğmenin bölge köşesinden içeri payı
+REGION_WIDGET_HIT_MARGIN = 6 * UI_SCALE  # parmak titremesi için düğme çevresi payı
+DIMMER_PICKUP = 0.15  # seçimden sonra parmak arası bu kadar değişmeden parlaklık oynamaz
+
+# RGB renk tekeri (bir el parmaklar bitişik + diğer el işaret parmağı)
+WHEEL_RADIUS = round(110 * UI_SCALE)
+WHEEL_ALPHA = 0.75
+WHEEL_MIN_SATURATION = 0.15
+# "Custom RGB" modunun atmosferi
+CUSTOM_DARKEN = 0.55
+CUSTOM_VIGNETTE = 0.40
+CUSTOM_TINT_STRENGTH = 0.60
+CUSTOM_TINT_GAIN = 1.20
+
+
+# Atmosfer modları.
+# background_darken: oda arka planının orta gri parlaklığındaki düşüş (0..1).
+# tint: (B, G, R) kanal çarpanları. vignette: arka planda köşe kararma oranı (0..1).
+# rim: kişi kenar ışığının (B, G, R) rengi.
+@dataclass(frozen=True)
+class LightMode:
+    name: str  # HUD'da gösterilir, yalnızca ASCII
+    background_darken: float
+    tint: tuple
+    vignette: float
+    rim: tuple
+
+
+MODES = (
+    LightMode("Natural Daylight", 0.00, (1.00, 1.00, 1.00), 0.10, (90, 95, 100)),
+    LightMode("Warm Tungsten", 0.35, (0.62, 0.88, 1.12), 0.35, (50, 140, 255)),
+    LightMode("Cinema Night", 0.80, (1.18, 0.98, 0.62), 0.55, (255, 180, 50)),
+    LightMode("Neon Purple", 0.60, (1.22, 0.62, 1.10), 0.45, (255, 60, 220)),
+)
+LIGHTS_OFF = LightMode("Lights Off", 0.80, (1.00, 0.68, 0.52), 0.65, (200, 130, 70))
+
+
+@dataclass
+class RegionState:
+    """Kendi ışık ayarı olan bir bölge."""
+
+    id: int  # ekranda #N; 1-9 tuşları bununla seçer
+    bbox: tuple  # (x1, y1, x2, y2) piksel
+    mode: LightMode
+    custom_rgb: tuple = None  # (R, G, B); doluysa mode yerine bu renk kullanılır
+    brightness: float = 1.0  # DIMMER_MIN..1.0
+    enabled: bool = True  # False: bölgenin ışığı uygulanmaz (ayarları korunur)
+
+# Ön plan (kişi). Oda ne kadar kararırsa kararsın yüzün orta gri parlaklığı
+# bu oranın altına inmez (1.0 = orijinal).
+FOREGROUND_MIN_GAIN = 0.70
+FOREGROUND_TINT_STRENGTH = 0.30  # mod renginin kişiye yansıma oranı
+KEY_LIGHT_TINT = (0.95, 1.00, 1.06)  # karanlık modlarda hafif sıcak ön ışık
+
+# Kenar ışığı
+RIM_STRENGTH = 0.18
+RIM_SIGMA = 1.0 * UI_SCALE  # 1/4 maske pikseli; büyüdükçe kenar ışığı kalınlaşır
+
+# Kişi segmentasyonu
+SEGMENTATION_MODEL = 1  # manzara modeli
+SEGMENTATION_INTERVAL = 2  # kaç karede bir çalışır; aradaki karelerde son maske kullanılır
+MASK_LOW = 0.50  # bu olasılığın altı arka plan
+MASK_HIGH = 0.85  # bu olasılığın üstü kişi
+MASK_ERODE = 0  # hale kalırsa 1-2: maskeyi içeri çeker (1/4 maske pikseli)
+MASK_BLUR = int(3 * UI_SCALE) | 1  # kenar yumuşatma çekirdeği (tek sayı)
+MASK_EMA = 0.65  # yeni karenin ağırlığı; küçüldükçe titreme azalır, iz artar
+
+GAMMA_MIN = 0.25
+GAMMA_MAX = 1.90
+
+# EMA katsayıları (kare başına; büyüdükçe geçiş hızlanır)
+EMA_MODE = 0.12
+EMA_DIMMER = 0.25
+EMA_SPOT_POSITION = 0.35
+EMA_SPOT_INTENSITY = 0.15
+EMA_SPOT_RADIUS = 0.20
+EMA_ROI = 0.20
+
+# Spot ışığı
+SPOT_RADIUS = 200 * UI_SCALE  # Gaussian sigma, tam kare pikseli
+SPOT_GAMMA = 1.60
+SPOT_TINT = (0.92, 1.00, 1.06)
+MASK_SCALE = 4  # maskeler 1/4 çözünürlükte hesaplanır
+
+# Netleştirme (unsharp mask). 0.0: kapalı
+SHARPEN_STRENGTH = 0.25
+SHARPEN_SIGMA = 1.0  # piksel; büyüdükçe daha kalın kenarları belirginleştirir
+
+# Otomatik düşük ışık: ortalama parlaklık (0-255) eşiğin altına inince devreye girer
+AUTO_LOW_LIGHT = True
+LOW_LIGHT_LUMA_THRESHOLD = 65  # bunun üstü: faktör 0 (aydınlık)
+LOW_LIGHT_RANGE = 35  # eşiğin bu kadar altında faktör 1 (tam karanlık); arası yumuşak geçiş
+LOW_LIGHT_GAMMA = 0.55  # algılama kopyasına tam karanlıkta uygulanan gamma (<1 aydınlatır)
+LOW_LIGHT_CHECK_INTERVAL = 15  # parlaklık kaç karede bir ölçülür
+EMA_LOW_LIGHT = 0.10  # faktörün kare başına hedefe yaklaşma hızı
+LOW_LIGHT_ON = 0.5  # faktör bunu aşınca gevşek takip eşiği kullanılır
+LOW_LIGHT_OFF = 0.2  # ve bunun altına inince normale döner (titremeyi önler)
+
+# Yalnızca algılama kopyası: el takibi için kontrast artırma (ana çıktı değişmez)
+LOW_LIGHT_CLAHE_CLIP = 2.5
+LOW_LIGHT_CLAHE_GRID = (8, 8)
+LOW_LIGHT_CLAHE_MIX = 0.5  # CLAHE sonucunun payı (1.0: tam CLAHE; gürültüyü de büyüttüğü için yarım)
+LOW_LIGHT_DENOISE_KERNEL = 7  # gamma/CLAHE'den önce gürültüyü bastıran Gauss çekirdeği (tek sayı)
+LOW_LIGHT_TRACKING_CONFIDENCE = 0.5  # düşük ışıkta MIN_TRACKING_CONFIDENCE yerine
+
+# Çıktı: gürültü koruması
+TEMPORAL_MAX_WEIGHT = 0.6  # tam karanlıkta önceki karenin en büyük payı
+TEMPORAL_DIFF_LOW = 10  # bu piksel farkına kadar (gürültü) tam süzülür
+TEMPORAL_DIFF_HIGH = 30  # bundan sonrası hareket sayılır, süzülmez (hayalet bırakmaz)
+LOW_LIGHT_SCREEN_STRENGTH = 0.55  # aktif ışık bölgelerinde gölge kaldıran screen katkısı
+
+# Hareket kombinasyonları
+# Eşikler bilek-orta parmak kökü mesafesine oranlıdır. Parmak uçlarının kalınlığı yüzünden
+# birbirine değen iki uç bile 0.15-0.30 görünür (PINCH_MIN gibi); bu yüzden 0.05 hiç tetiklenmez.
+OK_SIGN_MAX_PINCH = 0.30  # OK: başparmak-işaret ucu bundan yakın, orta/yüzük/serçe açık
+OK_SIGN_REACH = 1.55  # OK: orta/yüzük/serçe ucunun bileğe uzaklığı / kök uzaklığı bundan büyük (tam açık)
+OK_SIGN_UPRIGHT_COS = 0.70  # OK: bu parmakların yönü avuç eksenine en az bu kadar paralel (dik)
+OK_SIGN_PAIR_GUARD = 1.5  # iki el en son görüldükten sonra bu süre boyunca OK silmesi kapalı
+OK_SIGN_HOLD_SECONDS = 0.7  # OK'i bu kadar tutmak seçili bölgeyi siler (Z tuşu gibi)
+VICTORY_PAIR_HOLD_SECONDS = 0.6  # iki elle zafer: bölge atmosferini hepsine eşitler
+BUTTERFLY_THUMB_MAX = 0.30  # iki başparmak ucu arası / ortalama el boyu
+BUTTERFLY_PALM_MIN_CROSS = 0.20  # avuç içi kameraya dönük sayılması için en az |çarpım| (kenardan görünmesin)
+FLAP_DEADZONE = 0.4  # el boyu/sn; altı landmark titremesi sayılır
+FLAP_SPEED_MAX = 2.5  # el boyu/sn; bu hızda kanat çırpma yoğunluğu 1.0
+EMA_FLAP = 0.35
+
+# Dimmer güvenliği: işaret parmağıyla bölgeye giderken parlaklık oynamasın
+DIMMER_ENGAGE_DELTA = 0.30  # başparmak-işaret oranı bu pencerede bu kadar değişirse dimmer açılır
+DIMMER_ENGAGE_WINDOW = 0.5  # saniye
+DIMMER_IDLE_DELTA = 0.06  # oran bu kadardan az oynarsa ...
+DIMMER_IDLE_SECONDS = 1.0  # ... bu süre boyunca dimmer yeniden kilitlenir
+
+# Kelebek efekti (effects.py)
+BUTTERFLY_RATE_MIN = 8.0  # saniyede üretim; kanat çırpma arttıkça MAX'a çıkar
+BUTTERFLY_RATE_MAX = 14.0
+BUTTERFLY_MAX_COUNT = 45
+BUTTERFLY_LIFE = (2.5, 3.5)  # saniye
+BUTTERFLY_FADE_IN = 0.25
+BUTTERFLY_FADE_OUT = 0.7
+BUTTERFLY_SIZE = (13 * UI_SCALE, 22 * UI_SCALE)  # yarım kanat açıklığı, piksel
+BUTTERFLY_RISE = (45 * UI_SCALE, 100 * UI_SCALE)  # yukarı süzülme hızı, piksel/sn
+BUTTERFLY_SWAY = (14 * UI_SCALE, 38 * UI_SCALE)  # sağa-sola salınım genliği, piksel
+BUTTERFLY_SWAY_HZ = (0.8, 1.8)
+BUTTERFLY_FLAP_HZ = (6.0, 9.0)
+BUTTERFLY_THEME_SHARE = 0.45  # kelebeklerin seçili ışık rengini alma olasılığı
+# Diğerleri (B, G, R): turuncu, camgöbeği, altın
+BUTTERFLY_PALETTE = ((20, 120, 255), (220, 220, 40), (30, 190, 255))
+
+# Işık Paslaşma (Light Orb Pass): effects.LightOrbSystem, detector.HandTrackBook
+ORB_MAX_HANDS = 4  # mod açıkken algılanan en çok el (iki kişi); kapalıyken MAX_NUM_HANDS
+ORB_THROW_SPEED_THRESHOLD = 420 * UI_SCALE  # fırlatma için el hızı, piksel/sn (kısa bilek savurması yeter)
+ORB_MAX_SPEED = 2200 * UI_SCALE  # topun en yüksek hızı, piksel/sn
+ORB_CATCH_RADIUS = 95 * UI_SCALE  # avuç merkezi - top mesafesi, piksel
+ORB_THROW_COOLDOWN_SEC = 0.22  # fırlatan elin geri yakalama engeli
+ORB_DAMPING = 0.985  # 30 FPS'lik kare başına hız çarpanı (süreye göre ölçeklenir)
+ORB_SPAWN_HOLD = 0.3  # modu açtıktan sonra açık elin topu doğurması için bekleme, sn
+ORB_FOLLOW_HZ = 18.0  # tutulan topun avuç merkezini izleme hızı
+ORB_RADIUS = 18 * UI_SCALE  # beyaz-sıcak çekirdek yarıçapı (16-20), piksel; sekme payı da bu
+ORB_GLOW_RADIUS = 54 * UI_SCALE  # renkli dış parlama yarıçapı (48-60), piksel
+ORB_CATCH_GRACE = 0.25  # yakalama/doğma sonrası fırlatma yok (hızlı yakalayan el topu hemen geri atmasın)
+ORB_GRIP_FIST_SECONDS = 0.15  # tutan el bu süre yumruksa top avuca kilitlenir (GRIPPED); kısa bulanıklık sayılmaz
+ORB_GRIP_RELEASE_SECONDS = 0.08  # yumruk bu süre açık kalırsa kilit çözülür, savurma fırlatır
+ORB_COLORS = (  # C tuşu paleti (B, G, R): altın, camgöbeği, magenta, ateş turuncusu, zümrüt, buz mavisi
+    (60, 200, 255), (255, 230, 40), (230, 50, 255), (30, 110, 255), (120, 220, 60), (255, 200, 150),
+)
+MODE_SWITCH_THREE_HOLD_SECONDS = 0.75  # THREE pozu bu kadar sabit tutulursa LIGHTING <-> ORB_PASS
+MODE_SWITCH_MAX_SPEED = 200 * UI_SCALE  # THREE için en çok el hızı, piksel/sn (savurma sayılmaz)
+MODE_SWITCH_COOLDOWN = 1.0  # geçişten sonra yeni geçiş için bekleme, sn
+MODE_SWITCH_GRACE = 0.15  # THREE kısa süre (algılama titremesi) kaybolursa dolum sıfırlanmaz
+LANTERN_FIST_HOLD_SECONDS = 2.0  # LIGHTING'de kararlı FIST bu kadar sürerse El Feneri
+LANTERN_RING_START = 0.3  # dolum halkası yumruğun bu saniyesinde görünür olur
+LANTERN_OPEN_HOLD = 0.15  # fener açıkken OPEN/TOGETHER bu kadar kararlıysa ışık odaya dağılır
+LANTERN_DISPERSE_SECONDS = 0.40  # avuç açılınca ışığın elden odaya genişleme süresi
+LANTERN_LOST_SECONDS = 1.5  # fenerde el bu kadar görünmezse ışık sessizce normale döner
+LANTERN_TRACK_GATE = 350 * UI_SCALE  # fener elinin kareler arası eşleşme mesafesi, piksel
+LANTERN_FLOOR = 0.12  # fenerdeyken oda ışığının taban seviyesi (0.10-0.15)
+LANTERN_RADIUS = 230 * UI_SCALE  # ışık demetinin yarıçapı, piksel
+LANTERN_GLOW = 0.65  # demet merkezindeki renkli ışık katkısı
+LANTERN_EMA_LEVEL = 0.12  # kısılma/açılma hızı (kare başına)
+LANTERN_EMA_POSITION = 0.35  # feneri eli izleme yumuşatması
+ORB_LOSS_THROW_SPEED = 250 * UI_SCALE  # tutan el bundan hızlıyken kaybolursa top son hızla fırlar
+ORB_TRAIL_POINTS = 12  # kuyruk noktası sayısı (10-14)
+ORB_RING_SECONDS = 0.30  # yakalama halkası süresi
+ORB_HAND_LOST_SECONDS = 0.5  # tutan el bu kadar görünmezse top bırakılır
+ORB_FADE_HZ = 6.0  # top açılıp sönerken ışık yoğunluğunun EMA hızı
+ORB_DEFAULT_COLOR = (90, 205, 255)  # (B, G, R) sıcak altın; seçili renk yoksa
+# El takibi (detector.HandTrackBook)
+ORB_TRACK_GATE = 240 * UI_SCALE  # aynı elin kareler arası en büyük yer değiştirmesi
+ORB_TRACK_TTL = 0.4  # görünmeyen kimliğin saklanma süresi, sn
+ORB_VELOCITY_FRAMES = 2  # hız için son kare sayısı: kısa savurmalar ezilmesin
+# Topun çevre ışığı (lighting.py)
+ORB_LIGHT_RADIUS = 145 * UI_SCALE  # yalnızca topun yakınındaki el ve yüz (130-160)
+ORB_LIGHT_GAIN = 0.9  # ışık alan pikselin çarpma payı
+ORB_LIGHT_SCREEN = 0.65  # gölgeleri kaldıran screen payı
+
+# Enerji portalı (ORB_PASS): top eldeyken 5 parmak tam açık (başparmak dışarıda) sabit tutulunca
+FIVE_THUMB_SPLAY_MIN = 0.90  # gerçek kayıtta (20261215_205513) rahat açık el 0.80-0.84, bilerek açılmış el 0.90-1.02; eski 0.80 değeri rahat açık eli sınırda tutuyordu. başparmak ucu 4 - işaret kökü 5 uzaklığı / el boyu bunun üstünde: tam açık
+ORB_PORTAL_HOLD_SECONDS = 0.80  # FIVE_SPLAYED bu kadar sabit tutulunca top PORTAL olur
+ORB_PORTAL_RING_START = 0.25  # şarj halkası bu andan itibaren görünür
+ORB_PORTAL_MAX_SPEED = 180 * UI_SCALE  # bunun altında "sabit"; hızlanırsa şarj sıfırlanır
+ORB_PORTAL_RADIUS = 85 * UI_SCALE  # portal yarıçapı, piksel
+ORB_PORTAL_OPEN_SECONDS = 0.25  # küçük toptan portala genişleme
+ORB_PORTAL_CLOSE_SECONDS = 0.20  # FIST sonrası portaldan küçük topa dönüş
+ORB_PORTAL_FIST_SECONDS = 0.25  # portal formunda bu kadar yumruk portalı kapatır
+ORB_PORTAL_SPARKS = 22  # eşzamanlı kıvılcım sayısı (18-24)
+ORB_PORTAL_SPARK_LIFE = 0.55  # kıvılcım ömrü, sn
+ORB_PORTAL_LIGHT_RADIUS = 210 * UI_SCALE  # portalın çevre aydınlatma yarıçapı
+ORB_PORTAL_PULSE_HZ = 2.2
+ORB_PORTAL_PULSE_DEPTH = 0.15
+
+# Veri kaybı güvenliği
+CLEAR_ALL_HOLD_SECONDS = 2.0  # birleşik kıskaç bu kadar tutulursa TÜM bölgeler silinir
+CLEAR_ALL_GRACE_SECONDS = 0.5  # kıskaç birleştikten sonra bu süre hiçbir şey başlamaz (kırmızı halka da yok)
+VICTORY_HOLD_SECONDS = 0.35  # tek el ZAFER mod değiştirmeden önce bu kadar sabit durmalı
+OK_SIGN_ENTRY_SECONDS = 0.35  # OK silme sayacı (ve halkası) bu giriş beklemesinden sonra başlar
+SHAKA_TWO_HAND_HOLD_SECONDS = 0.8  # iki el kadrajdayken Shaka kilidi için kararlı tutma süresi
+WHEEL_STICKY_FINGERS = 3  # tekerlek açıkken avuç elinde en az bu kadar parmak yeter (histerezis)
+UNDO_LIMIT = 5  # geri alma yığını derinliği
+UNDO_COALESCE_SECONDS = 0.8  # sürekli ayarlar (dimmer, tekerlek) bu aralıktan sık ise tek adım sayılır
+NOTICE_SECONDS = 1.2  # HUD bildirimi (UNDO) ekranda kalma süresi
+
+# El takibi kararlılığı
+ONE_EURO_MIN_CUTOFF = 1.2  # landmark filtresi: durağanken kesim frekansı (Hz)
+ONE_EURO_BETA = 0.015  # hız arttıkça kesimi yükseltir (gecikme azalır)
+ONE_EURO_D_CUTOFF = 1.0  # türev (hız) yumuşatma kesimi
+ONE_EURO_RESET_SECONDS = 1.0  # bu kadar görünmeyen elin filtre durumu silinir
+ONE_EURO_MAX_GAP = 0.25  # kareler arası bu aralıktan uzunsa filtre o noktadan yeniden başlar
+FINGER_OPEN_MARGIN = 0.18  # kapalı parmak yalnızca bunun üstünde açılır (histerezis)
+FINGER_CLOSE_MARGIN = 0.10  # açık parmak yalnızca bunun altında kapanır
+DEBOUNCE_WINDOW_SECONDS = 0.28  # zaman bazlı kayan pencere
+DEBOUNCE_MIN_SHARE = 0.70  # pencere örneklerinin en az bu oranı aynı hareket olmalı
+DEBOUNCE_MIN_SAMPLES = 3  # ve en az bu kadar örnek
+GLITCH_SECONDS = 0.10  # farklı hareket bu kadar sürerse tutma/dolum sayaçları sıfırlanır
+HANDEDNESS_VOTE = 7  # sağ/sol etiketi için son bu kadar etiketin çoğunluğu
+
+# --- Arka plan segmentasyonu, yardim ekrani, kayit ---
+SEGMENTATION_ASYNC = True  # kisi segmentasyonu ayri is parcaciginda; ana dongu beklemez
+SEGMENTATION_ASYNC_INTERVAL = 1  # is parciginda her hazir karede calisir (dongu zaten beklemez)
+RECORD_SECONDS = 10.0  # B tusu: bu kadar saniyelik landmark akisi kaydedilir (otomatik durur)
+RECORD_DIR = "recordings"
+HELP_ALPHA = 0.72  # yardim panelinin arka plan opakligi
+POSE_LABEL_SCALE = 0.9  # el yanindaki poz etiketi boyutu
+
+# --- Ses tepkili isik (audio.py, effects.AudioLightMapper) ---
+AUDIO_BLOCKSIZE = 1024  # sounddevice callback blok boyu (ornek)
+AUDIO_NOISE_FLOOR = 0.008  # bu RMS altindaki ses sessizlik sayilir (-1..1 olcegi)
+AUDIO_AGC_SECONDS = 4.0  # otomatik kazanc: son bu kadar saniyenin tepe degerine gore normalize
+AUDIO_AGC_MIN_RANGE = 0.02  # tepe bundan kucukse bolen bu olur (sessizlik buyutulmez)
+AUDIO_BANDS = ((20, 200), (200, 2000), (2000, 8000))  # Bas, Mid, Tiz (Hz)
+AUDIO_ATTACK = 0.65  # yumusatma: yukselirken hizli (blok basina, 1024 ornek @44.1 kHz)
+AUDIO_RELEASE = 0.15  # yumusatma: dusurken yavas
+AUDIO_BEAT_RATIO = 1.45  # bas, son AUDIO_BEAT_HISTORY ortalamasinin bu kati asarsa vurus
+AUDIO_BEAT_COOLDOWN = 0.25  # iki vurus arasi en az sure (sn)
+AUDIO_BEAT_MIN = 0.25  # normalize bas bunun altindaysa vurus sayilmaz
+AUDIO_BEAT_HISTORY = 1.0  # vurus ortalamasi penceresi (sn)
+AUDIO_MULT_MIN = 0.65  # PULSE: parlaklik carpani alt siniri
+AUDIO_MULT_MAX = 1.35  # PULSE: parlaklik carpani ust siniri
+AUDIO_PRESENCE_GAIN = 3.0  # seviye*bu kadar 1'e ulasinca isik tam modulasyona girer (sessizlik = nötr)
+AUDIO_BEAT_FLASH = 0.25  # BEAT: vurusta suruse eklenen kisa parlama
+AUDIO_FLASH_DECAY = 6.0  # parlama sonumu (1/sn)
+AUDIO_LIGHT_EMA = 0.35  # modulasyon sirasinda isik parlakligi icin en az EMA (kare basina)
+AUDIO_COLOR_EMA = 0.10  # BEAT renk gecisi (kare basina)
+AUDIO_PULSE_MIN = 0.85  # ORB_PASS topu/portali ve LANTERN: bas ile nabiz carpani alt siniri (sessizlik = 1.0)
+AUDIO_PULSE_MAX = 1.25  # ust sinir
+AUDIO_SOURCE = "SYS"  # "SYS": Windows sistem sesi (WASAPI loopback), "MIC": mikrofon
+AUDIO_STYLES = ("PULSE", "BEAT", "BANDS")
+AUDIO_PALETTE = (  # BEAT: uyumlu palet, (R, G, B)
+    (255, 70, 120), (255, 150, 50), (255, 220, 80), (80, 220, 160), (70, 140, 255), (170, 90, 255),
+)
+
+# Kristal Sürüsü (ORB_PASS): top eldeyken VICTORY 0.35 sn -> kristallere ayrılır; FIST 0.35 sn -> toplanır
+ORB_CRYSTAL_HOLD_SECONDS = 0.35  # elde VICTORY bu kadar sabit tutulunca top kristallere ayrılır
+ORB_CRYSTAL_COUNT = 46  # kristal sayısı
+ORB_CRYSTAL_GATHER_FIST_SECONDS = 0.35  # sürüde FIST bu kadar tutulunca kristaller toplanır
+ORB_CRYSTAL_GATHER_SECONDS = 0.30  # manyetik toplanma süresi
+ORB_CRYSTAL_SIZE = (4, 10)  # kristal boyu aralığı, piksel (UI_SCALE ile çarpılır)
+ORB_CRYSTAL_TRAIL = 5  # kristal başına kuyruk noktası
+ORB_CRYSTAL_BURST_SPEED = (450, 900)  # patlama hızı aralığı, piksel/sn
+ORB_CRYSTAL_SWIPE_SPEED = 380 * UI_SCALE  # bu el hızında sürü o yöne fırlar, kenardan seker
+ORB_CRYSTAL_FOLLOW = 55.0  # elin hedef noktasına yay katsayısı
+ORB_CRYSTAL_PUSH = 2.6  # el hız vektörünün yönlendirme itkisi
+ORB_CRYSTAL_SEPARATION = 54 * UI_SCALE  # birbirinden ayrışma mesafesi, piksel
+ORB_CRYSTAL_MAX_SPEED = 1900 * UI_SCALE
+ORB_CRYSTAL_GLOW = 2.4  # parlama yarıçapı = boy * bu
+ORB_CRYSTAL_LIGHT = 0.85  # sürünün çevre aydınlatma yoğunluğu çarpanı
+ORB_CRYSTAL_SPREAD_FULL = 260 * UI_SCALE  # bu yayılımda çevre ışığı geniş çekirdeğe geçer
+
+# Kristal Sürüsü görünümü: holografik/prizmatik cam. Her tema BGR renk dörtlüsü (primary, secondary, accent, specular).
+CRYSTAL_THEMES = (
+    ("HOLOGRAPHIC_PRISM", (255, 215, 90), (225, 70, 255), (110, 195, 255), (255, 252, 246)),  # buz mavisi / fuşya / altın-şeftali
+    ("AURORA_ICE", (205, 255, 80), (255, 130, 110), (130, 255, 190), (255, 255, 246)),  # turkuaz-yeşil / mavi-mor / nane
+    ("SUNSET_OPAL", (95, 145, 255), (175, 80, 255), (235, 232, 130), (228, 246, 255)),  # mercan / pembe / opal akuamarin
+    ("AMETHYST_GOLD", (255, 105, 175), (240, 75, 120), (75, 205, 255), (236, 250, 255)),  # ametist / indigo / altın
+    ("NEON_LAGOON", (235, 255, 20), (150, 30, 255), (60, 235, 255), (255, 255, 240)),  # neon camgöbeği / magenta / sarı
+    ("LASER_LIME", (90, 255, 140), (255, 90, 190), (255, 230, 90), (245, 255, 250)),  # lazer yeşil / mor / buz mavisi
+)
+CRYSTAL_THEME_DEFAULT = 0
+CRYSTAL_THEME_EMA = 8.0  # tema geçişi renk yumuşatma hızı (1/sn)
+CRYSTAL_FACET_GAIN = 0.6  # faset katmanının eklemeli parlaklığı
+CRYSTAL_CHROMA_PX = 1.5  # kromatik kenar kayması, piksel (UI_SCALE ile çarpılır)
+CRYSTAL_DUST_COUNT = 42  # arka plan bokeh/prizma tozu
+CRYSTAL_DUST_SIZE = (1.5, 4)  # toz noktası boyu, piksel
+CRYSTAL_FG_COUNT = 5  # ön plan bulanık kristal
+CRYSTAL_FG_SIZE = (14, 24)  # ön plan kristal boyu, piksel
+
+# Ses tepkili renk (M açıkken): bas vuruşunda top/portal rengi ve kristal teması bir sonrakine geçer
+AUDIO_ORB_COLOR_COOLDOWN = 0.35  # iki renk değişimi arası en az süre, sn
+AUDIO_ORB_COLOR_SECONDS = 0.22  # renk geçişinin süresi (lerp), sn
+AUDIO_CRYSTAL_SHIFT = 2.4  # mid enerjisinin faset renk kaymasına katkısı (radyan)
+AUDIO_CRYSTAL_GLINT = 0.6  # treble enerjisinin parıltıya katkısı
+
+# Kristal Hortumu (CRYSTAL_TORNADO): sürüde FIVE_SPLAYED 0.35 sn -> elin üzerinde dönen konik sarmal
+ORB_VORTEX_HOLD_SECONDS = 0.35  # sürüde FIVE_SPLAYED (hortuma giriş) ve hortumda VICTORY (fırlatma) tutma süresi
+ORB_VORTEX_PULL_SECONDS = 0.35  # kristallerin huni yörüngelerine yumuşak çekilme süresi
+ORB_VORTEX_R_BOT = 18 * UI_SCALE  # huni alt yarıçapı, piksel
+ORB_VORTEX_R_TOP = 115 * UI_SCALE  # huni üst yarıçapı
+ORB_VORTEX_HEIGHT = 250 * UI_SCALE  # tek elde varsayılan huni boyu (avuçtan yukarı)
+ORB_VORTEX_EXPONENT = 1.35  # r(h) = r_bot + (r_top - r_bot) * h ** exponent
+ORB_VORTEX_TILT_Y = 0.24  # elips eğimi (sahte 3B)
+ORB_VORTEX_SPIN = 7.5  # alt katman açısal hızı, rad/sn
+ORB_VORTEX_SPIN_DECAY = 0.62  # üst katman bu oranda daha yavaş (açısal momentum hissi)
+ORB_VORTEX_RISE = 0.20  # normalize yükselme hızı, 1/sn
+ORB_VORTEX_FRONT = (1.15, 1.0)  # z > 0 (ön yüz): (boyut çarpanı, parlaklık)
+ORB_VORTEX_BACK = (0.72, 0.55)  # z < 0 (arka yüz): (boyut çarpanı, parlaklık)
+ORB_VORTEX_ANCHOR_TAU = 0.05  # huni eksenini elin noktasına bağlayan gecikme, sn
+ORB_VORTEX_FLING_RADIAL = 220 * UI_SCALE  # fırlatmada teğetsel hıza eklenen dışa itki, px/sn
+ORB_VORTEX_BASS_RADIUS = 0.18  # bas enerjisiyle huni yarıçapı nabzı
+ORB_VORTEX_BEAT_KICK = 0.25  # bas vuruşunda anlık genişleme
+
+# Hortum: sarmal şeritler, tek/iki el fiziği, müzik dalgası
+ORB_VORTEX_RIBBONS = 4  # aşağıdan yukarı dönen ince enerji şeridi sayısı (3-4)
+ORB_VORTEX_RIBBON_TWIST = 5.5  # şeridin tepeye kadar sarım açısı, rad
+ORB_VORTEX_RING_RADIUS = 2.4  # taban halkası yarıçapı = R_BOT * bu
+ORB_VORTEX_LAG_TAU = 0.22  # üst katmanların tabana yay gecikmesi, sn (S-eğrisi)
+ORB_VORTEX_BEND = 1.0  # gecikme farkının eğrilmeye katkısı
+ORB_VORTEX_FAST_SPEED = 380 * UI_SCALE  # bu el hızında dönüş kısa süre ivmelenir
+ORB_VORTEX_SPIN_BOOST = 1.2  # hızlı el / vuruşta açısal hız artışı (oran)
+ORB_VORTEX_BOOST_TAU = 0.4  # ivmelenmenin sönme süresi, sn
+ORB_VORTEX_LEN_MIN = 160 * UI_SCALE  # iki elle hortum boyu alt sınırı
+ORB_VORTEX_LEN_MAX = 460 * UI_SCALE  # üst sınırı
+ORB_VORTEX_WAVE_SECONDS = 0.35  # bas vuruşu parlama dalgasının tabandan tepeye yükselme süresi
+ORB_VORTEX_WAVE_GAIN = 1.2  # dalga tepe parlaklık artışı

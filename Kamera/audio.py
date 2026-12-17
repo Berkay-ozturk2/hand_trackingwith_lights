@@ -1,0 +1,342 @@
+"""Ses analizi: mikrofondan seviye, 3 bant enerjisi ve bas vuruşu (beat).
+
+Analiz `sounddevice` callback iş parçacığında çalışır; ana döngü yalnızca en son durumu
+`get_state()` ile kilitsiz okur (değiştirilemez bir kayıt, tek atama = atomik).
+Mikrofon yoksa, izin verilmezse veya cihaz koparsa hiçbir şey fırlatılmaz: durum
+`nomic` olur ve ışıklar nötr kalır.
+"""
+
+import threading
+import time
+from collections import deque
+from typing import NamedTuple
+
+import numpy as np
+
+import config
+
+_REFERENCE_BLOCK = 1024 / 44100.0  # yumuşatma katsayılarının tanımlandığı blok süresi (sn)
+_BEAT_FLASH_SECONDS = 0.10  # `beat` bayrağının açık kaldığı akış süresi
+_STALL_SECONDS = 1.5  # callback bu kadar susarsa cihaz koptu sayılır
+_MIN_SAMPLES = 64
+_VIRTUAL_MICS = ("camo", "iriun", "droidcam", "obs", "virtual", "epoccam", "ndi")
+
+
+class AudioState(NamedTuple):
+    """Ana döngünün okuduğu anlık ses durumu (hepsi 0..1)."""
+
+    level: float = 0.0
+    bass: float = 0.0
+    mid: float = 0.0
+    treble: float = 0.0
+    beat: bool = False  # son ~0.1 sn içinde vuruş oldu
+    beat_id: int = 0  # her vuruşta artar; kareler arasında vuruş kaçırmamak için
+    available: bool = False  # mikrofon verisi akıyor
+
+
+_SILENT = AudioState()
+
+
+class _LoopbackHandle:
+    """pyaudiowpatch akışını sounddevice akışı gibi stop()/close() ile kapatılabilir yapar."""
+
+    def __init__(self, pa, stream):
+        self._pa, self._stream = pa, stream
+
+    def stop(self):
+        self._stream.stop_stream()
+
+    def close(self):
+        try:
+            self._stream.close()
+        finally:
+            self._pa.terminate()
+
+
+class AudioReactiveAnalyzer:
+    """Mikrofonu dinler (veya feed_samples ile örnek alır) ve ses durumunu üretir."""
+
+    def __init__(self, blocksize=None, noise_floor=None, device=None, source=None):
+        self.blocksize = blocksize or config.AUDIO_BLOCKSIZE
+        self.noise_floor = config.AUDIO_NOISE_FLOOR if noise_floor is None else noise_floor
+        self.device = device
+        self.source = (source or config.AUDIO_SOURCE).upper()  # "SYS" (WASAPI loopback) | "MIC"
+        self.device_name = ""
+        self.rms = 0.0  # son bloğun ham RMS değeri (debug göstergesi)
+        self.note = ""  # ör. loopback açılamayıp MIC'e düşüldü
+        self._streaming = False
+        self.error = ""
+        self._state = _SILENT
+        self._stream = None
+        self._lock = threading.Lock()  # yalnızca start/stop için; get_state kullanmaz
+        self._wanted = False
+        self._device_rate = 0
+        self._last_feed = 0.0
+        self._window_cache = {}
+        self._reset_analysis()
+
+    # --- Durum ---------------------------------------------------------------------------
+
+    @property
+    def status(self):
+        """'off' | 'starting' | 'ok' | 'nomic' (HUD'daki NO MIC için)."""
+        if not self._wanted:
+            return "off"
+        if self.error:
+            return "nomic"
+        if self.source == "SYS" and self._streaming:
+            return "ok"  # loopback sessizken callback hiç gelmez; bu bir arıza değildir
+        if self._last_feed == 0.0:
+            return "starting"
+        if time.monotonic() - self._last_feed > _STALL_SECONDS:
+            return "nomic"
+        return "ok"
+
+    def get_state(self):
+        """Son ses durumu; kilit beklemez. Veri akmıyorsa sessiz/nötr durum döner."""
+        if self._last_feed and time.monotonic() - self._last_feed > _STALL_SECONDS:
+            return _SILENT
+        return self._state
+
+    # --- Mikrofon ------------------------------------------------------------------------
+
+    def start(self):
+        """Kaynağı arka planda açar; döngüyü bekletmez. Hata olursa status 'nomic' olur."""
+        with self._lock:
+            if self._wanted:
+                return
+            self._wanted = True
+            self.error = ""
+            self.note = ""
+            self._last_feed = 0.0
+        threading.Thread(target=self._open, name="audio-open", daemon=True).start()
+
+    def stop(self):
+        """Kaynağı bırakır ve durumu sıfırlar."""
+        with self._lock:
+            self._wanted = False
+            stream, self._stream = self._stream, None
+            self._state = _SILENT
+            self._last_feed = 0.0
+            self._streaming = False
+        if stream is not None:
+            threading.Thread(target=self._close, args=(stream,), daemon=True).start()
+
+    def set_source(self, source):
+        """SYS <-> MIC geçişi; çalışıyorsa yeni kaynakla yeniden başlatır."""
+        source = source.upper()
+        with self._lock:
+            running = self._wanted
+        if source == self.source and running:
+            return
+        if running:
+            self.stop()
+        self.source = source
+        self._reset_analysis()
+        if running:
+            self.start()
+
+    def toggle_source(self):
+        self.set_source("MIC" if self.source == "SYS" else "SYS")
+        return self.source
+
+    def _open(self):
+        stream = None
+        if self.source == "SYS":
+            try:
+                stream = self._open_loopback()
+            except Exception as exc:  # paket yok, loopback aygıtı yok...
+                self.note = f"loopback: {str(exc) or exc.__class__.__name__}"
+                self.source = "MIC"
+                self._reset_analysis()
+        if stream is None:
+            try:
+                stream = self._open_mic()
+            except Exception as exc:  # mikrofon yok, izin yok, sürücü hatası...
+                self.error = str(exc) or exc.__class__.__name__
+                return
+        with self._lock:
+            if self._wanted:
+                self._stream = stream
+                self._streaming = True
+                return
+        self._close(stream)  # açılırken kapatma istendi
+
+    def _open_mic(self):
+        import sounddevice as sd
+
+        device = self.device if self.device is not None else self._real_input_device(sd)
+        info = sd.query_devices(device, "input")
+        rate = int(info["default_samplerate"])
+        self._device_rate = rate  # ilk callback start() dönmeden gelebilir
+        self.device_name = str(info["name"])
+        stream = sd.InputStream(
+            device=device, channels=1, samplerate=rate,
+            blocksize=self.blocksize, dtype="float32", callback=self._callback,
+        )
+        stream.start()
+        return stream
+
+    @staticmethod
+    def _real_input_device(sd):
+        """Varsayılan giriş Camo/Iriun gibi sanal mikrofonsa gerçek bir giriş cihazı seç."""
+        try:
+            default = sd.query_devices(kind="input")
+            if not any(v in str(default["name"]).lower() for v in _VIRTUAL_MICS):
+                return None
+            for index, info in enumerate(sd.query_devices()):
+                name = str(info["name"]).lower()
+                if info["max_input_channels"] > 0 and not any(v in name for v in _VIRTUAL_MICS) \
+                        and "loopback" not in name and "stereo mix" not in name \
+                        and "stereo kar" not in name:
+                    return index
+        except Exception:
+            pass
+        return None
+
+    def _open_loopback(self):
+        """Aktif Windows çıkış aygıtının sesini WASAPI loopback ile yakalar (pyaudiowpatch)."""
+        import pyaudiowpatch as pyaudio
+
+        pa = pyaudio.PyAudio()
+        try:
+            info = pa.get_default_wasapi_loopback()
+            channels = max(1, int(info["maxInputChannels"]))
+            rate = int(info["defaultSampleRate"])
+            self._device_rate = rate
+            self.device_name = str(info["name"])
+
+            def callback(data, frame_count, time_info, status):
+                try:
+                    x = np.frombuffer(data, np.float32)
+                    if channels > 1:
+                        x = x[: x.size - x.size % channels].reshape(-1, channels).mean(axis=1)
+                    self.feed_samples(x, rate)
+                except Exception as exc:
+                    self.error = str(exc) or exc.__class__.__name__
+                return (None, pyaudio.paContinue)
+
+            stream = pa.open(format=pyaudio.paFloat32, channels=channels, rate=rate, input=True,
+                             input_device_index=int(info["index"]),
+                             frames_per_buffer=self.blocksize, stream_callback=callback)
+        except Exception:
+            pa.terminate()
+            raise
+        return _LoopbackHandle(pa, stream)
+
+    @staticmethod
+    def _close(stream):
+        try:
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
+
+    def _callback(self, indata, frames, time_info, status):
+        try:
+            self.feed_samples(indata[:, 0], self._stream_rate())
+        except Exception as exc:  # callback içinde istisna akışı öldürür
+            self.error = str(exc) or exc.__class__.__name__
+
+    def _stream_rate(self):
+        return self._device_rate or 44100
+
+    # --- Analiz --------------------------------------------------------------------------
+
+    def _reset_analysis(self):
+        self._rate = 0
+        self._history = deque()  # (süre, (seviye, bas, mid, tiz)) AGC penceresi
+        self._history_seconds = 0.0
+        self._bass_recent = deque()  # (süre, normalize bas) vuruş ortalaması için
+        self._bass_recent_seconds = 0.0
+        self._smooth = np.zeros(4, np.float64)
+        self._clock = 0.0  # akış zamanı (örneklerden), duvar saatinden bağımsız
+        self._last_beat = -1e9
+        self._beat_id = 0
+
+    def feed_samples(self, samples, samplerate):
+        """Bir örnek bloğunu analiz eder ve durumu günceller (callback dışında da çağrılabilir)."""
+        x = np.asarray(samples, np.float32)
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        n = x.size
+        if n < _MIN_SAMPLES or samplerate <= 0:
+            return
+        self._rate = samplerate
+        duration = n / float(samplerate)
+        x = x - x.mean()
+
+        rms = float(np.sqrt(np.mean(x * x)))
+        self.rms = rms
+        if rms < self.noise_floor:
+            raw = np.zeros(4, np.float64)
+        else:
+            raw = np.concatenate(([rms], self._band_rms(x, samplerate)))
+            raw = np.maximum(raw - 0.5 * self.noise_floor, 0.0)
+
+        # AGC: son AUDIO_AGC_SECONDS içindeki tepe değere göre normalize et.
+        self._history.append((duration, raw))
+        self._history_seconds += duration
+        while self._history_seconds - self._history[0][0] >= config.AUDIO_AGC_SECONDS:
+            self._history_seconds -= self._history.popleft()[0]
+        peak = np.max([values for _, values in self._history], axis=0)
+        norm = np.clip(raw / np.maximum(peak, config.AUDIO_AGC_MIN_RANGE), 0.0, 1.0)
+
+        beat = self._detect_beat(norm[1], duration)
+        self._clock += duration
+
+        # Asimetrik yumuşatma; katsayı blok süresinden bağımsız olacak biçimde ölçeklenir.
+        scale = duration / _REFERENCE_BLOCK
+        attack = 1.0 - (1.0 - config.AUDIO_ATTACK) ** scale
+        release = 1.0 - (1.0 - config.AUDIO_RELEASE) ** scale
+        alpha = np.where(norm > self._smooth, attack, release)
+        self._smooth += alpha * (norm - self._smooth)
+
+        s = self._smooth
+        self._last_feed = time.monotonic()
+        self._state = AudioState(
+            float(s[0]), float(s[1]), float(s[2]), float(s[3]),
+            self._clock - self._last_beat <= _BEAT_FLASH_SECONDS, self._beat_id, True,
+        )
+        return beat
+
+    def _band_rms(self, x, rate):
+        n = x.size
+        window, edges, norm = self._window_for(n, rate)
+        power = np.abs(np.fft.rfft(x * window)) ** 2
+        return np.sqrt(np.array([
+            2.0 * power[lo:hi].sum() / norm for lo, hi in edges
+        ]))
+
+    def _window_for(self, n, rate):
+        key = (n, int(rate))
+        cached = self._window_cache.get(key)
+        if cached is None:
+            window = np.hanning(n).astype(np.float32)
+            freqs = np.fft.rfftfreq(n, 1.0 / rate)
+            edges = []
+            for low, high in config.AUDIO_BANDS:
+                lo = int(np.searchsorted(freqs, low, side="left"))
+                hi = int(np.searchsorted(freqs, high, side="left"))
+                edges.append((lo, max(hi, lo + 1)))
+            cached = self._window_cache[key] = (window, edges, n * float(np.sum(window ** 2)))
+        return cached
+
+    def _detect_beat(self, bass, duration):
+        """Bas, son ~1 sn ortalamasının belirgin üstüne çıkarsa ve bekleme dolduysa vuruş."""
+        recent = self._bass_recent
+        mean = (sum(v * d for d, v in recent) / self._bass_recent_seconds
+                if self._bass_recent_seconds > 0.0 else 0.0)
+        beat = (
+            bass > config.AUDIO_BEAT_MIN
+            and bass > config.AUDIO_BEAT_RATIO * mean
+            and self._clock - self._last_beat >= config.AUDIO_BEAT_COOLDOWN
+        )
+        if beat:
+            self._last_beat = self._clock
+            self._beat_id += 1
+        recent.append((duration, float(bass)))
+        self._bass_recent_seconds += duration
+        while self._bass_recent_seconds - recent[0][0] >= config.AUDIO_BEAT_HISTORY:
+            self._bass_recent_seconds -= recent.popleft()[0]
+        return beat
