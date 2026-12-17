@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Sanal ortam
+.venv/
+venv/
+env/
+
+# Gizli anahtarlar ve yerel ayarlar
+.env
+.mcp.json
+.claude/
+
+# Editör / IDE
+.vscode/
+.idea/
+
+# Sistem dosyaları
+.DS_Store
+Thumbs.db
+
+# Yerel yardımcı dosyalar
+tum_kodlar.txt
