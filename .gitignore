@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Sanal ortam
 .venv/
@@ -11,6 +12,13 @@ env/
 .env
 .mcp.json
 .claude/
+
+# Yalnızca yerelde kullanılan geliştirme aracı (Gemini MCP sunucusu)
+gemini_mcp.py
+
+# Landmark kayıtları: yalnızca örnek kayıt repoda tutulur
+recordings/*
+!recordings/hand_session_20261215_205331.json
 
 # Editör / IDE
 .vscode/

@@ -29,6 +29,8 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+`requirements.txt` yalnızca uygulamanın doğrudan kullandığı paketleri sabitler; MediaPipe'ın kendi bağımlılıkları (jax, matplotlib, scipy vb.) otomatik kurulur.
+
 ## Çalıştırma
 
 ```bash
@@ -68,7 +70,23 @@ python main.py --headless      # pencere açmadan çalış (sanal kamera otomati
 | `recorder.py` | Landmark kaydı (JSON) ve kayıttan oynatma |
 | `virtual_cam.py` | Sanal kamera çıkışı |
 | `config.py` | Ayarlar |
-| `gemini_mcp.py` | Geliştirme sırasında kullanılan Gemini araştırma aracı (MCP sunucusu; uygulamanın çalışması için gerekmez) |
-| `recordings/` | Örnek landmark kayıtları |
+| `recordings/` | Örnek landmark kaydı (`B` tuşuyla alınan yeni kayıtlar repoya eklenmez) |
+| `tests/` | Kamerasız (headless) testler |
 
-> `gemini_mcp.py` çalıştırılacaksa API anahtarı `GEMINI_API_KEY` ortam değişkeninden okunur; anahtarı asla repoya eklemeyin.
+## Testler
+
+Testler kamera, mikrofon veya pencere açmaz; örnek kayıt ve sentetik karelerle çalışır.
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+| Test dosyası | Kapsam |
+|---|---|
+| `tests/test_gestures.py` | Tek ve iki el hareket sınıflandırması |
+| `tests/test_state_machine.py` | Hareket durum makinesi: örnek kayıtla uçtan uca, kilit, Işık Paslaşma modu |
+| `tests/test_recorder.py` | Landmark kaydı: dosya biçimi, kaydet/oku, kayıttan oynatma |
+| `tests/test_performance.py` | Işık motoru: 1280x720 karede p95 < 33 ms (her mod, spot, düşük ışık) |
+
+Performans testleri makineye bağlıdır; yavaş bir makinede `SKIP_PERF=1` ile atlanabilir, sınır `PERF_P95_MS` ile değiştirilebilir.
