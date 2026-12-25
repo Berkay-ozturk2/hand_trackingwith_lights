@@ -317,6 +317,7 @@ class ControlState:
     split_rim: bool = True  # G tuşu: kişinin sol ve sağ kenarı ayrı renkte
     bokeh: str = "OFF"  # F tuşu: config.BACKGROUND_BLUR kademesi
     back_aura: str = "OFF"  # E tuşu: config.BACK_AURA_MODES
+    paint_mode: str = "OFF"  # W tuşu: config.PAINT_MODES (ışıkla çizim)
     dimmer: float = 1.0
     spot_active: bool = False
     spot_center: tuple = None  # el görünmüyorsa None
@@ -374,6 +375,17 @@ class ControlState:
         modes = config.BACK_AURA_MODES
         self.back_aura = modes[(modes.index(self.back_aura) + 1) % len(modes)]
         return self.back_aura
+
+    def cycle_paint(self):
+        """W tuşu: ışıkla çizimin bir sonraki moduna geçer ve adını döndürür."""
+        modes = config.PAINT_MODES
+        self.paint_mode = modes[(modes.index(self.paint_mode) + 1) % len(modes)]
+        return self.paint_mode
+
+    @property
+    def painting(self):
+        """İşaret parmağı şu an kalem mi (yalnızca LIGHTING)."""
+        return self.paint_mode != "OFF" and not self.orb_mode
 
     @property
     def editing(self):
@@ -445,6 +457,11 @@ class GestureStateMachine:
     def notice(self):
         """Kısa süreli HUD bildirimi (ör. UNDO); süresi dolduysa boş yazı."""
         return self._notice if self._clock() < self._notice_until else ""
+
+    def notify(self, text):
+        """Kısa süreli HUD bildirimi gösterir (yalnızca ASCII)."""
+        self._notice = text
+        self._notice_until = self._clock() + config.NOTICE_SECONDS
 
     def _push_undo(self, tag=None):
         """Değişiklikten ÖNCE çağrılır. Aynı etiketli sürekli ayar (dimmer, tekerlek) tek adım sayılır."""
@@ -910,6 +927,8 @@ class GestureStateMachine:
             self._last_pair = now
         elif now - self._last_pair < config.TWO_HAND_RELEASE_COOLDOWN and raw is not Gesture.SHAKA:
             raw = Gesture.NONE  # eller inerken ışık yanlışlıkla değişmesin
+        if state.painting and raw in (Gesture.DIMMER, Gesture.COLOR_WHEEL):
+            raw = Gesture.NONE  # işaret parmağı kalemdir: parlaklık ve renk tekeri çalışmaz
         if raw is Gesture.PINCH_PAIR or len(hands) >= 2 and any(h.is_pinching for h in hands):
             # Bölge çizimi başlıyor: tek el dimmer/silme/seçim sayaçları sıfırlanır.
             self._stop_hold()
@@ -961,8 +980,11 @@ class GestureStateMachine:
         self._update_butterfly(gesture, hands)
 
         # Önce çubuk düğmeleri, sonra bölge odağı; ikisi de sürerken dimmer susar.
-        holding = self._update_toolbar(hands, now, frame_size)
-        if holding:
+        holding = not state.painting and self._update_toolbar(hands, now, frame_size)
+        if state.painting:
+            self._stop_toolbar()  # odaktaki bölge korunur, çizim bitince çubuğu geri gelir
+            self._stop_hover()
+        elif holding:
             self._stop_hover()
         else:
             holding = self._update_hover(hands, now, frame_size)

@@ -11,14 +11,13 @@ import cv2
 import numpy as np
 
 import config
-from .back_aura import spectrum_of
-from .common import TAU
+from .common import TAU, spectrum_of
 
 _SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
 _HORIZON = np.array((255, 215, 150), np.float32)  # sessizlik çizgisi, (B, G, R)
 
 
-class _Family(NamedTuple):
+class WaveFamily(NamedTuple):
     color: tuple  # (B, G, R)
     height: float  # en yüksek genlik, kutu yüksekliğine oranı
     cycles: float  # kutu boyunca dalga sayısı
@@ -28,10 +27,10 @@ class _Family(NamedTuple):
     bands: slice  # AudioState.spectrum içindeki bantları
 
 
-_FAMILIES = (  # arkadan öne: bas, mid, tiz
-    _Family((255, 50, 125), 0.35, 1.4, 1.7, 1.5, 7, slice(0, 5)),
-    _Family((255, 135, 25), 0.29, 2.4, -2.6, 1.3, 6, slice(5, 11)),
-    _Family((255, 245, 175), 0.19, 4.2, 4.4, 1.1, 5, slice(11, 16)),
+FAMILIES = (  # arkadan öne: bas, mid, tiz
+    WaveFamily((255, 50, 125), 0.35, 1.4, 1.7, 1.5, 7, slice(0, 5)),
+    WaveFamily((255, 135, 25), 0.29, 2.4, -2.6, 1.3, 6, slice(5, 11)),
+    WaveFamily((255, 245, 175), 0.19, 4.2, 4.4, 1.1, 5, slice(11, 16)),
 )
 _MAX_HEIGHT = 0.38  # vuruş gerilimiyle bile aşılmaz; hale kutunun içinde kalır
 
@@ -39,6 +38,43 @@ _MAX_HEIGHT = 0.38  # vuruş gerilimiyle bile aşılmaz; hale kutunun içinde ka
 def _ease(t):
     t = np.clip(t, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
+
+
+def draw_line(layer, x, y, color, thickness=1):
+    """Alt piksel hassasiyetli yumuşak çizgi. x: 0..1 (katman genişliği), y: piksel."""
+    points = np.stack((x * (layer.shape[1] - 1), np.broadcast_to(y, x.shape)), axis=1)
+    points = np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(layer, [points], False, np.clip(color, 0, 255).tolist(), thickness,
+                  cv2.LINE_AA, _SHIFT)
+
+
+def draw_family(layer, family, x, center_y, span, level, loudness, flash, phase, spectrum,
+                thickness=1):
+    """Bir dalga ailesinin şeritlerini çizer; uçlarda hepsi center_y çizgisinde birleşir.
+
+    x: 0..1 noktaları, span: genlik oranlarının uygulandığı yükseklik (piksel), spectrum: 16 bant.
+    """
+    visible = min(1.0, 5.0 * level)
+    if visible < 0.02:
+        return
+    bands = spectrum[family.bands]
+    # Ailenin kendi bantları ortadan uçlara doğru genliği dalgalandırır.
+    texture = np.interp(np.abs(2.0 * x - 1.0), np.linspace(0.0, 1.0, len(bands)),
+                        bands / max(float(bands.max()), 0.05))
+    height = family.height * level ** 0.8 * (1.0 + 0.30 * flash)
+    envelope = min(height, _MAX_HEIGHT) * span * np.sin(np.pi * x) ** 2 * (0.7 + 0.3 * texture)
+    glow = visible * (0.55 + 0.30 * level + 0.15 * loudness)
+    color = np.array(family.color, np.float32)
+    angle = TAU * family.cycles * x
+    for number in range(family.ribbons):
+        t = number / (family.ribbons - 1)  # 0: en silik ve basık şerit, 1: ailenin çekirdeği
+        shift = family.spread * (1.0 - t)
+        wave = (0.78 * np.sin(angle + phase - shift)
+                + 0.22 * np.sin(1.7 * angle - 0.6 * phase + 1.6 * shift))
+        tone = color * glow * (0.28 + 0.72 * t * t)
+        if number == family.ribbons - 1:
+            tone = tone + visible * (45.0 + 110.0 * flash)  # çekirdek beyaza yaklaşır
+        draw_line(layer, x, center_y + envelope * (0.35 + 0.65 * t) * wave, tone, thickness)
 
 
 def wave_rect(shape):
@@ -87,7 +123,7 @@ class AudioWaveVisualizer:
         self.loudness += (rise if loudness > self.loudness else fall) * (loudness - self.loudness)
         self.flash += rise * (self._pulse - self.flash)  # anında değil, yumuşakça parlar
         self._pulse *= math.exp(-dt / config.AUDIO_WAVE_FLASH_TAU)
-        for index, family in enumerate(_FAMILIES):
+        for index, family in enumerate(FAMILIES):
             self._phase[index] += dt * family.speed * (0.6 + 0.8 * self.levels[index])
 
     def _prepare(self, width, height):
@@ -103,40 +139,6 @@ class AudioWaveVisualizer:
         self._fade = cv2.merge([np.round(255 * light).astype(np.uint8)] * 3)
         self._taper = cv2.merge([np.tile(np.round(255 * taper).astype(np.uint8), (height, 1))] * 3)
         self._x = np.linspace(0.0, 1.0, max(width // 3, 16))
-        self._window = np.sin(np.pi * self._x) ** 2
-        self._center = np.abs(2.0 * self._x - 1.0)  # 0 ortada, 1 uçlarda
-
-    def _points(self, offsets):
-        """Orta çizgiden sapmaları (piksel) cv2.polylines noktalarına çevirir."""
-        width, height = self._size
-        points = np.stack((self._x * (width - 1), (height - 1) / 2.0 + offsets), axis=1)
-        return np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
-
-    def _draw_family(self, layer, index):
-        family, level = _FAMILIES[index], float(self.levels[index])
-        visible = min(1.0, 5.0 * level)
-        if visible < 0.02:
-            return
-        bands = self._spectrum[family.bands]
-        # Ailenin kendi bantları ortadan uçlara doğru genliği dalgalandırır.
-        texture = np.interp(self._center, np.linspace(0.0, 1.0, len(bands)),
-                            bands / max(float(bands.max()), 0.05))
-        height = family.height * level ** 0.8 * (1.0 + 0.30 * self.flash)
-        envelope = min(height, _MAX_HEIGHT) * self._size[1] * self._window * (0.7 + 0.3 * texture)
-        glow = visible * (0.55 + 0.30 * level + 0.15 * self.loudness)
-        color = np.array(family.color, np.float32)
-        angle, phase = TAU * family.cycles * self._x, self._phase[index]
-        for number in range(family.ribbons):
-            t = number / (family.ribbons - 1)  # 0: en silik ve basık şerit, 1: ailenin çekirdeği
-            shift = family.spread * (1.0 - t)
-            wave = (0.78 * np.sin(angle + phase - shift)
-                    + 0.22 * np.sin(1.7 * angle - 0.6 * phase + 1.6 * shift))
-            tone = color * glow * (0.28 + 0.72 * t * t)
-            if number == family.ribbons - 1:
-                tone = tone + visible * (45.0 + 110.0 * self.flash)  # çekirdek beyaza yaklaşır
-            cv2.polylines(layer, [self._points(envelope * (0.35 + 0.65 * t) * wave)], False,
-                          np.clip(tone, 0, 255).tolist(), max(1, round(config.UI_SCALE)),
-                          cv2.LINE_AA, _SHIFT)
 
     def draw(self, frame):
         """Dalgayı karenin sol altına yerinde çizer; yalnızca wave_rect() kutusu değişir."""
@@ -148,16 +150,16 @@ class AudioWaveVisualizer:
             self._prepare(width, height)
         breath = 0.5 + 0.5 * math.sin(TAU * self._time / config.AUDIO_WAVE_BREATH_SECONDS)
         light = np.zeros((height, width, 3), np.uint8)
-        for index in range(len(_FAMILIES)):  # aileler ayrı katmanda: kesişimler toplanıp parlar
+        center, thickness = (height - 1) / 2.0, max(1, round(config.UI_SCALE))
+        for index, family in enumerate(FAMILIES):  # aileler ayrı katmanda: kesişimler toplanıp parlar
             layer = np.zeros_like(light)
-            self._draw_family(layer, index)
+            draw_family(layer, family, self._x, center, height, float(self.levels[index]),
+                        self.loudness, self.flash, self._phase[index], self._spectrum, thickness)
             cv2.add(light, layer, dst=light)
         light = cv2.multiply(light, self._taper, scale=1.0 / 255.0)
         line = np.zeros_like(light)
         horizon = _HORIZON * (0.50 + 0.16 * breath + 0.30 * self.flash)
-        cv2.polylines(line, [self._points(np.zeros_like(self._x))], False,
-                      np.clip(horizon, 0, 255).tolist(), max(1, round(config.UI_SCALE)),
-                      cv2.LINE_AA, _SHIFT)
+        draw_line(line, self._x, center, horizon, thickness)
         cv2.add(light, line, dst=light)
         halo = cv2.GaussianBlur(light, (0, 0), config.AUDIO_WAVE_GLOW_SIGMA)
         light = cv2.addWeighted(light, 1.0, halo, 1.5 + 0.6 * self.flash, 0.0)

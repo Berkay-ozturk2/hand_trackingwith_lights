@@ -230,6 +230,38 @@ BUTTERFLY_THEME_SHARE = 0.45  # kelebeklerin seçili ışık rengini alma olası
 # Diğerleri (B, G, R): turuncu, camgöbeği, altın
 BUTTERFLY_PALETTE = ((20, 120, 255), (220, 220, 40), (30, 190, 255))
 
+
+@dataclass(frozen=True)
+class ParticleStyle:
+    """Kelebek dışındaki parçacık temalarının ayarları; ikililer (en az, en çok) aralığıdır."""
+
+    rate: float  # kelebek üretim hızının katı
+    life: tuple  # saniye
+    size: tuple  # sprite yarıçapı, piksel
+    rise: tuple  # yukarı hız, piksel/sn; negatif: aşağı
+    sway: tuple  # sağa-sola salınım genliği, piksel
+    sway_hz: tuple
+    wobble: tuple  # ikinci, dikey ağırlıklı salınımın genliği, piksel
+    flap_hz: tuple  # nabız, titreme veya dönüş hızı
+    palette: tuple  # (B, G, R) renkler
+
+
+PARTICLE_THEMES = ("BUTTERFLY", "FIREFLY", "EMBERS", "SNOW")  # P tuşunun sırası; HUD için ASCII
+PARTICLE_STYLES = {
+    "FIREFLY": ParticleStyle(
+        1.0, (3.0, 4.5), (13 * UI_SCALE, 22 * UI_SCALE), (8 * UI_SCALE, 34 * UI_SCALE),
+        (26 * UI_SCALE, 60 * UI_SCALE), (0.18, 0.40), (12 * UI_SCALE, 30 * UI_SCALE), (0.5, 1.0),
+        ((70, 245, 215), (60, 225, 255), (110, 255, 170))),
+    "EMBERS": ParticleStyle(
+        2.0, (1.1, 1.9), (11 * UI_SCALE, 20 * UI_SCALE), (150 * UI_SCALE, 280 * UI_SCALE),
+        (6 * UI_SCALE, 20 * UI_SCALE), (0.8, 1.6), (0.0, 5 * UI_SCALE), (4.0, 8.0),
+        ((25, 95, 255), (35, 150, 255), (60, 200, 255))),
+    "SNOW": ParticleStyle(
+        1.0, (3.5, 5.0), (9 * UI_SCALE, 16 * UI_SCALE), (-95 * UI_SCALE, -50 * UI_SCALE),
+        (10 * UI_SCALE, 28 * UI_SCALE), (0.25, 0.55), (0.0, 4 * UI_SCALE), (0.3, 0.9),
+        ((255, 250, 245), (255, 238, 215), (255, 225, 190))),
+}
+
 # Işık Paslaşma (Light Orb Pass): effects.LightOrbSystem, detector.HandTrackBook
 ORB_MAX_HANDS = 4  # mod açıkken algılanan en çok el (iki kişi); kapalıyken MAX_NUM_HANDS
 ORB_THROW_SPEED_THRESHOLD = 420 * UI_SCALE  # fırlatma için el hızı, piksel/sn (kısa bilek savurması yeter)
@@ -438,7 +470,7 @@ ORB_VORTEX_WAVE_SECONDS = 0.35  # bas vuruşu parlama dalgasının tabandan tepe
 ORB_VORTEX_WAVE_GAIN = 1.2  # dalga tepe parlaklık artışı
 
 # Kişi arkası ses katmanı (effects/back_aura.py, E tuşu). Boylar tam kare pikselidir.
-BACK_AURA_MODES = ("OFF", "AURA", "SPECTRUM")  # sıra, tuşun geçiş sırasıdır
+BACK_AURA_MODES = ("OFF", "AURA", "SPECTRUM", "WAVE")  # sıra, tuşun geçiş sırasıdır
 BACK_AURA_DEFAULT_COLOR = (255, 190, 110)  # (B, G, R) yumuşak buz mavisi; tema rengi yoksa
 BACK_AURA_FADE_TAU = 0.25  # açılma/sönme ve renk geçişi süresi, sn
 BACK_AURA_FOLLOW_TAU = 0.20  # kişinin kütle merkezini izleme süresi, sn
@@ -456,6 +488,9 @@ BACK_AURA_RING_SPEED = 620 * UI_SCALE  # halkanın yayılma hızı, piksel/sn
 BACK_AURA_BAR_LENGTH = 150 * UI_SCALE  # en uzun spektrum çubuğu
 BACK_AURA_ARC_DEGREES = 125  # yayın tepeden her iki yana açısı
 BACK_AURA_BAR_HUE = 0.14  # bastan tize çubuk ton kayması
+BACK_AURA_WAVE_HEIGHT = 540 * UI_SCALE  # WAVE dalgasının aktığı şeridin yüksekliği
+BACK_AURA_WAVE_IDLE = 0.34  # sessizlikte dalganın seviyesi (0..1)
+BACK_AURA_WAVE_GLOW_SIGMA = 14 * UI_SCALE  # neon halenin yumuşaklığı
 
 # Neon ses dalgası (effects/audio_wave.py): önizlemenin sol altında, M ile ses açıkken.
 AUDIO_WAVE_SIZE = (260 * UI_SCALE, 88 * UI_SCALE)  # kutu genişliği ve yüksekliği, piksel
@@ -466,3 +501,49 @@ AUDIO_WAVE_RISE_TAU = 0.04  # dalganın yükselme süresi, sn
 AUDIO_WAVE_FALL_TAU = 0.18  # alçalma süresi
 AUDIO_WAVE_FLASH_TAU = 0.16  # vuruş parlamasının sönme süresi
 AUDIO_WAVE_BREATH_SECONDS = 4.0  # sessizlikteki çizginin nefes döngüsü
+
+# İki el arası plazma arkı (effects/plasma_arc.py, Q tuşu). Boylar 720p pikselidir.
+PLASMA_HOLD_SECONDS = 0.35  # ORB PASS: iki kıskaç bu kadar tutulunca açılır, yumruk bu kadar tutulunca kapanır
+PLASMA_COLORS = ((255, 225, 60), (255, 70, 170))  # (B, G, R) camgöbeği ana, mor ikincil; tema rengi yoksa
+PLASMA_SIDE_HUE = 0.14  # tema renginde ikincil hatların ton kayması (tam tur = 1)
+PLASMA_MAX_DIST = 620 * UI_SCALE  # iki el arası bunu aşınca ark incelip zayıflar
+PLASMA_BREAK_DIST = 960 * UI_SCALE  # bu mesafede kıvılcım saçarak kopar
+PLASMA_MAX_SWING = 190 * UI_SCALE  # hattın eksenden en çok sapması
+PLASMA_REFRESH_HZ = 13.0  # fraktal biçimin yenilenme hızı; eller bitişikken iki katı
+PLASMA_RISE_TAU = 0.06  # arkın belirme süresi, sn
+PLASMA_FALL_TAU = 0.10  # sönme süresi
+PLASMA_GRIP_TAU = 0.08  # uçların avuç merkezi ile kıskaç ucu arasındaki geçişi
+PLASMA_BASS_TAU = 0.05  # basın ek yumuşatması
+PLASMA_FLASH_TAU = 0.13  # vuruş parlamasının sönme süresi
+PLASMA_BRANCH_LENGTH = 130 * UI_SCALE  # vuruşta fırlayan en uzun çatal
+PLASMA_BRANCH_LIFE = 0.24  # çatalın ömrü, sn
+PLASMA_CONTACT_RADIUS = 22 * UI_SCALE  # avuçtaki plazma çekirdeğinin yarıçapı
+PLASMA_GLOW_SIGMA = 10 * UI_SCALE  # neon halenin yumuşaklığı
+PLASMA_SHADE = 0.55  # arkın altındaki zeminin en çok kısılma oranı (0..1)
+PLASMA_BREAK_SPARKS = 22  # kopma anındaki kıvılcım
+PLASMA_STRETCH_SPARKS = 30  # gerilen arkın saniyedeki en çok kıvılcımı
+PLASMA_MAX_SPARKS = 48
+PLASMA_SPARK_LIFE = 0.35  # sn
+PLASMA_SPARK_SPEED = 380 * UI_SCALE  # piksel/sn
+PLASMA_SPARK_GRAVITY = 700 * UI_SCALE  # piksel/sn^2
+
+# Işıkla çizim (effects/light_paint.py, W tuşu)
+PAINT_MODES = ("OFF", "FADE", "HOLD")  # sıra, tuşun geçiş sırasıdır
+PAINT_COLORS = ((255, 225, 60), (190, 60, 255), (90, 255, 150), (50, 160, 255), (255, 90, 160))  # (B, G, R); ışık modunun rengi yoksa her çizgide sıradaki
+PAINT_FADE_SECONDS = 3.5  # FADE: bir noktanın ömrü
+PAINT_FADE_START = 0.30  # ömrün bu oranına kadar tam parlak
+PAINT_MAX_POINTS = 1500  # bütün çizgilerdeki toplam nokta; aşılınca en eski çizgi silinir
+PAINT_MAX_STROKES = 80
+PAINT_SMOOTH_TAU = 0.045  # kalem ucunun EMA süresi, sn
+PAINT_MIN_STEP = 3 * UI_SCALE  # iki nokta arası en az uzaklık, piksel
+PAINT_MIN_LENGTH = 14 * UI_SCALE  # daha kısa parça çizgi sayılmaz (poz geçişi titremesi)
+PAINT_MAX_JUMP = 260 * UI_SCALE  # parmak ucu bir karede bundan çok sıçrarsa çizgi kesilir
+PAINT_WIDTH_SLOW = 9 * UI_SCALE  # yavaş çizerken kalınlık, piksel
+PAINT_WIDTH_FAST = 3 * UI_SCALE  # hızlı savururken
+PAINT_FAST_SPEED = 1500 * UI_SCALE  # en ince çizgiye ulaşılan hız, piksel/sn
+PAINT_TAPER = 26 * UI_SCALE  # çizgi uçlarının incelme boyu
+PAINT_TIP_RADIUS = 16 * UI_SCALE  # kalem ucundaki kıvılcım
+PAINT_GLOW_SIGMA = 8 * UI_SCALE  # neon halenin yumuşaklığı
+PAINT_SHADE = 0.55  # izlerin altındaki zeminin en çok kısılma oranı (0..1)
+PAINT_BEAT_GAIN = 0.35  # vuruşta en çok parlama artışı
+PAINT_FLASH_TAU = 0.15  # vuruş parlamasının sönme süresi, sn

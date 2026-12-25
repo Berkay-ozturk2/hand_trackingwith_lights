@@ -1,38 +1,34 @@
-"""Kişinin arkasında kalan ses tepkili katman: siluet halesi (AURA) ve yay spektrumu (SPECTRUM).
+"""Kişinin arkasında kalan ses tepkili katman: siluet halesi (AURA), yay spektrumu
+(SPECTRUM) ve tam genişlikte neon dalga (WAVE).
 
-Her şey kişi maskesinin 1/4 çözünürlüğünde çizilir, maskeyle kesilir ve kareye eklenir; kişinin
-içindeki pikseller hiç değişmez.
+Hale ve spektrum kişi maskesinin 1/4 çözünürlüğünde, dalga 1/2 çözünürlükte çizilir; hepsi maskeyle
+kesilip kareye eklenir ve kişinin içindeki pikseller hiç değişmez.
 """
 
-import colorsys
 import math
 
 import cv2
 import numpy as np
 
 import config
-from .common import TAU, theme_color
+from .audio_wave import FAMILIES, draw_family, draw_line
+from .common import TAU, shift_hue, spectrum_of, theme_color
 
 _KERNEL = np.ones((3, 3), np.uint8)
 _SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
 _TINY = 4  # geniş haleler 1/4 maskenin de 1/4'ünde bulanıklaştırılır
 _BANDS = config.AUDIO_SPECTRUM_BANDS
+_WAVE_SCALE = 2  # dalga 1/2 çözünürlükte çizilir: ince şeritler keskin kalır
+_WAVE_FAMILIES = tuple(family._replace(ribbons=min(family.ribbons, 6)) for family in FAMILIES)
+_WAVE_IDLE = (1.0, 0.8, 0.5)  # sessizlikteki seviyenin bas, mid ve tiz ailelerine oranı
 
 
-def _shift_hue(bgr, turn):
-    """(B, G, R) rengin tonunu `turn` tam tur kadar kaydırır."""
-    h, s, v = colorsys.rgb_to_hsv(*(float(c) / 255.0 for c in reversed(bgr)))
-    rgb = colorsys.hsv_to_rgb((h + turn) % 1.0, s, v)
-    return np.array(rgb[::-1], np.float32) * 255.0
-
-
-def spectrum_of(audio):
-    """16 bant; AudioState'te spektrum yoksa bas/mid/tiz değerlerinden türetilir."""
-    if len(audio.spectrum) == _BANDS:
-        return np.array(audio.spectrum, np.float32)
-    anchors = np.array((0.15, 0.5, 0.85)) * (_BANDS - 1)
-    return np.interp(np.arange(_BANDS), anchors,
-                     (audio.bass, audio.mid, audio.treble)).astype(np.float32)
+def _wave_colors(theme):
+    """Bas, mid ve tiz ailelerinin renkleri (3, 3): temadan türer; tema yoksa mor, mavi, camgöbeği."""
+    if theme is None:
+        return np.array([family.color for family in _WAVE_FAMILIES], np.float32)
+    main = np.array(theme, np.float32)
+    return np.stack((main, shift_hue(theme, config.BACK_AURA_BAR_HUE), main + 0.7 * (255.0 - main)))
 
 
 class BackAuraSystem:
@@ -44,6 +40,8 @@ class BackAuraSystem:
         self.center = None  # kişinin yumuşatılmış kütle merkezi, 1/4 piksel; None: kişi yok
         self._radius = 0.0  # kişiyle aynı alanlı dairenin yarıçapı, 1/4 piksel
         self._color = None
+        self._wave_color = None  # dalga ailelerinin renkleri (3, 3)
+        self._phase = np.array((0.0, 2.1, 4.2))  # dalga ailelerinin akışı
         self._time = 0.0
         self._flash = 0.0
         self._beat_seen = None
@@ -67,8 +65,14 @@ class BackAuraSystem:
 
         self._update_audio(dt, audio, mode)
         self._track_person(dt, person_mask)
-        color = np.array(theme_color(control) or config.BACK_AURA_DEFAULT_COLOR, np.float32)
+        theme = theme_color(control)
+        color = np.array(theme or config.BACK_AURA_DEFAULT_COLOR, np.float32)
         self._color = color if self._color is None else self._color + fade * (color - self._color)
+        colors = _wave_colors(theme)
+        self._wave_color = (colors if self._wave_color is None
+                            else self._wave_color + fade * (colors - self._wave_color))
+        for index, family in enumerate(_WAVE_FAMILIES):
+            self._phase[index] += dt * family.speed * (0.4 + 0.8 * float(self._drive[index]))
 
     def _update_audio(self, dt, audio, mode):
         self.rings = [age + dt for age in self.rings if age + dt < config.BACK_AURA_RING_SECONDS]
@@ -101,22 +105,71 @@ class BackAuraSystem:
             self.center = self.center + k * (goal - self.center)
             self._radius += k * (radius - self._radius)
 
-    def draw(self, frame, person_mask):
-        """Efekti yalnızca arka plan piksellerine ekler (yerinde). Maske veya kişi yoksa çizmez."""
-        if person_mask is None or self.center is None or not self.active:
+    def draw(self, frame, person_mask, lantern_level=0.0):
+        """Efekti yalnızca arka plan piksellerine ekler (yerinde). Maske veya kişi yoksa çizmez.
+
+        lantern_level: El Feneri odayı ne kadar kararttı (0..1); katman aynı oranda söner.
+        """
+        strength = 1.0 - min(max(lantern_level, 0.0), 1.0)
+        if person_mask is None or self.center is None or not self.active or strength <= 0.0:
             return
-        aura, spectrum = self.levels["AURA"], self.levels["SPECTRUM"]
+        # Maskesi tam 1 olan hücrenin komşuları da sıfırlanır: büyütme sırasında ara değerler
+        # kişinin içine sızmasın.
+        room = np.where(cv2.dilate(person_mask, _KERNEL) >= 0.999, np.float32(0.0),
+                        1.0 - person_mask) * np.float32(strength)
+        aura, spectrum, wave = (self.levels[name] for name in ("AURA", "SPECTRUM", "WAVE"))
+        if aura > 0.0 or spectrum > 0.0:
+            self._draw_glow(frame, person_mask, room, aura, spectrum)
+        if wave > 0.0:
+            self._draw_wave(frame, room * np.float32(wave))
+
+    def _draw_glow(self, frame, person_mask, room, aura, spectrum):
+        """AURA ve SPECTRUM: 1/4 çözünürlükte hale, halkalar ve çubuklar."""
         light = self._halo(person_mask, aura, spectrum)
         if self.rings and aura > 0.0:
             light += self._draw_rings(person_mask.shape)[..., None] * (self._color * aura)
         if spectrum > 0.0:
             light += self._draw_bars(person_mask.shape) * np.float32(spectrum)
-
-        # Maskesi tam 1 olan hücrenin komşuları da sıfırlanır: büyütme sırasında ara değerler
-        # kişinin içine sızmasın.
-        room = np.where(cv2.dilate(person_mask, _KERNEL) >= 0.999, np.float32(0.0),
-                        1.0 - person_mask)
         self._add(frame, cv2.convertScaleAbs(light * room[..., None]))
+
+    def _draw_wave(self, frame, room):
+        """WAVE: kütle merkezi hizasında tam genişlikte akan dalga; yalnızca kendi şeridi işlenir."""
+        height, width = frame.shape[0] // _WAVE_SCALE, frame.shape[1] // _WAVE_SCALE
+        span = config.BACK_AURA_WAVE_HEIGHT / _WAVE_SCALE
+        middle = float(self.center[1]) * config.MASK_SCALE / _WAVE_SCALE
+        top, bottom = max(int(middle - span / 2), 0), min(int(middle + span / 2) + 1, height)
+        if bottom - top < 2:
+            return
+        breath = 0.5 + 0.5 * math.sin(TAU * self._time / config.BACK_AURA_BREATH_SECONDS)
+        idle = config.BACK_AURA_WAVE_IDLE * (0.6 + 0.4 * breath)
+        loudness = float(self._drive[:3].max())
+        x = np.linspace(0.0, 1.0, width // 6)
+        light = np.zeros((bottom - top, width, 3), np.uint8)
+        for index, family in enumerate(_WAVE_FAMILIES):  # kesişimler toplanıp parlar
+            layer = np.zeros_like(light)
+            level = max(float(self._drive[index]), idle * _WAVE_IDLE[index])
+            draw_family(layer, family._replace(color=self._wave_color[index]), x, middle - top, span,
+                        level, loudness, self._flash, self._phase[index], self._drive[3:])
+            cv2.add(light, layer, dst=light)
+        # Uçlarda üst üste binen şeritler tek ince çizgi kalsın.
+        edge = np.clip(np.minimum(np.arange(width), np.arange(width)[::-1]) / (0.22 * width), 0.0, 1.0)
+        taper = np.round(255 * (0.15 + 0.85 * edge * edge * (3.0 - 2.0 * edge))).astype(np.uint8)
+        light = cv2.multiply(light, cv2.merge([np.tile(taper, (bottom - top, 1))] * 3), scale=1.0 / 255.0)
+        line = np.zeros_like(light)
+        draw_line(line, x, middle - top, self._wave_color[2] * (0.45 + 0.15 * breath + 0.3 * self._flash))
+        cv2.add(light, line, dst=light)
+        # Hale yarı boyutta bulanıklaştırılır: aynı yumuşaklık, dörtte bir iş.
+        tiny = cv2.resize(light, (width // 2, max((bottom - top) // 2, 1)), interpolation=cv2.INTER_AREA)
+        tiny = cv2.GaussianBlur(tiny, (0, 0), config.BACK_AURA_WAVE_GLOW_SIGMA / (2 * _WAVE_SCALE))
+        halo = cv2.resize(tiny, (width, bottom - top), interpolation=cv2.INTER_LINEAR)
+        light = cv2.addWeighted(light, 1.0, halo, 1.6 + 0.8 * self._flash, 0.0)
+
+        keep = cv2.resize(room, (width, height), interpolation=cv2.INTER_LINEAR)[top:bottom]
+        light = cv2.multiply(light, cv2.merge([cv2.convertScaleAbs(keep, alpha=255.0)] * 3),
+                             scale=1.0 / 255.0)
+        area = frame[top * _WAVE_SCALE:bottom * _WAVE_SCALE, :width * _WAVE_SCALE]
+        cv2.add(area, cv2.resize(light, (area.shape[1], area.shape[0]),
+                                 interpolation=cv2.INTER_LINEAR), dst=area)
 
     def _halo(self, mask, aura, spectrum):
         """Siluetten dışa sönen katmanlar (float32, 0..255). SPECTRUM yalnızca dış katmanı kullanır."""
@@ -136,7 +189,7 @@ class BackAuraSystem:
         outer = (idle + 0.55 * bass) * (aura + 0.6 * spectrum)
         light = spread(wide)[..., None] * (self._color * outer)
         if aura > 0.0:
-            tinted = _shift_hue(self._color, config.BACK_AURA_MID_HUE * mid)
+            tinted = shift_hue(self._color, config.BACK_AURA_MID_HUE * mid)
             light += spread(config.BACK_AURA_MID_SIGMA)[..., None] * (
                 tinted * np.float32((0.5 * idle + 0.6 * mid) * aura))
             near = cv2.GaussianBlur(mask, (0, 0), config.BACK_AURA_INNER_SIGMA / config.MASK_SCALE)
@@ -169,7 +222,7 @@ class BackAuraSystem:
                                         - 0.5 * band)
             length = span * (0.08 + 0.05 * wave + 0.87 * float(value))
             angle = math.radians(config.BACK_AURA_ARC_DEGREES) * (band + 0.5) / _BANDS
-            color = _shift_hue(self._color, config.BACK_AURA_BAR_HUE * band / (_BANDS - 1))
+            color = shift_hue(self._color, config.BACK_AURA_BAR_HUE * band / (_BANDS - 1))
             color = tuple(float(c) for c in color * gain * (0.55 + 0.45 * float(value)))
             for side in (-1.0, 1.0):
                 dx, dy = side * math.sin(angle), -math.cos(angle)

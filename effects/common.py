@@ -1,11 +1,15 @@
 """Efekt modüllerinin ortak sabitleri ve yardımcıları."""
 
+import colorsys
 import math
 
 import cv2
 import numpy as np
 
+import config
+
 TAU = 2.0 * math.pi
+_SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
 
 
 def _vivid(bgr):
@@ -27,6 +31,54 @@ def theme_color(control):
     if rim.max() - rim.min() < 60:  # gri tonlu mod
         return None
     return _vivid(tuple(int(v) for v in rim))
+
+
+def shift_hue(bgr, turn):
+    """(B, G, R) rengin tonunu `turn` tam tur kadar kaydırır."""
+    h, s, v = colorsys.rgb_to_hsv(*(float(c) / 255.0 for c in reversed(bgr)))
+    rgb = colorsys.hsv_to_rgb((h + turn) % 1.0, s, v)
+    return np.array(rgb[::-1], np.float32) * 255.0
+
+
+def spectrum_of(audio):
+    """16 bant; AudioState'te spektrum yoksa bas/mid/tiz değerlerinden türetilir."""
+    bands = config.AUDIO_SPECTRUM_BANDS
+    if len(audio.spectrum) == bands:
+        return np.array(audio.spectrum, np.float32)
+    anchors = np.array((0.15, 0.5, 0.85)) * (bands - 1)
+    return np.interp(np.arange(bands), anchors,
+                     (audio.bass, audio.mid, audio.treble)).astype(np.float32)
+
+
+def draw_polyline(layer, points, color, thickness):
+    """(N, 2) noktalardan alt piksel hassasiyetli yumuşak çizgi; kalınlık piksel, en az 1."""
+    points = np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(layer, [points], False, np.clip(color, 0, 255).tolist(),
+                  max(1, round(thickness)), cv2.LINE_AA, _SHIFT)
+
+
+def draw_disc(layer, center, radius, color):
+    """Alt piksel hassasiyetli dolu daire."""
+    unit = 1 << _SHIFT
+    cv2.circle(layer, tuple(int(round(v * unit)) for v in center), max(int(radius * unit), unit),
+               np.clip(color, 0, 255).tolist(), -1, cv2.LINE_AA, _SHIFT)
+
+
+def neon_light(sharp, small, sigma, gain, shade):
+    """Keskin katman ile küçültülmüş hale katmanından (ışık, zemin payı) üretir; add_light ile eklenir.
+
+    Zemin ışığın altında en çok `shade` oranında kısılır: neon parlak duvarda beyaza boğulmaz.
+    """
+    halo = cv2.GaussianBlur(small, (0, 0), sigma)
+    halo = cv2.resize(halo, sharp.shape[1::-1], interpolation=cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(cv2.max(halo, sharp), cv2.COLOR_BGR2GRAY)
+    keep = cv2.merge([cv2.convertScaleAbs(gray, alpha=-shade, beta=255.0)] * 3)
+    return cv2.addWeighted(sharp, 1.0, halo, gain, 0.0), keep
+
+
+def add_light(area, light, keep):
+    """neon_light() katmanını kare parçasına yerinde ekler."""
+    cv2.add(cv2.multiply(area, keep, scale=1.0 / 255.0), light, dst=area)
 
 
 def _bake_glow(radius, profile):

@@ -8,11 +8,12 @@ import hud
 import main
 from audio import AudioReactiveAnalyzer, AudioState
 from detector import ControlState
-from effects import BackAuraSystem
+from effects import BackAuraSystem, ButterflyParticleSystem, LightOrbSystem
+from lighting import VirtualLightingEngine
 
 W, H, S = config.FRAME_WIDTH, config.FRAME_HEIGHT, config.MASK_SCALE
 RATE, BLOCK, DT = 44100, 1024, 1 / 30
-MODES = ["AURA", "SPECTRUM"]
+MODES = ["AURA", "SPECTRUM", "WAVE"]
 
 
 # --- audio.py ------------------------------------------------------------------------------------
@@ -193,6 +194,68 @@ def test_lights_off_fades_the_layer_out(mode):
     np.testing.assert_array_equal(after, before)
 
 
+def test_wave_spans_the_frame_and_thins_out_at_both_ends():
+    mask, control = person_mask(), ControlState(back_aura="WAVE")
+    aura = settled(control, mask, loud())
+    frame = np.zeros((H, W, 3), np.uint8)
+    aura.draw(frame, mask)
+    lit = frame.max(axis=2) > 100
+    middle = round(float(aura.center[1]) * S)
+
+    def spread(x1, x2):
+        rows = np.flatnonzero(lit[:, x1:x2].any(axis=1))
+        return np.abs(rows - middle).max()
+
+    assert lit[:, :4].any() and lit[:, -4:].any()  # çizgi iki kenara da ulaşır
+    assert spread(0, 30) < 14 and spread(W - 30, W) < 14
+    assert max(spread(200, 480), spread(800, 1080)) > 45
+
+
+def test_wave_follows_the_person_height():
+    control, rows = ControlState(back_aura="WAVE"), []
+    for y in (60, 110):
+        mask = np.zeros((H // S, W // S), np.float32)
+        cv2.circle(mask, (160, y), 40, 1.0, -1)
+        frame = np.zeros((H, W, 3), np.uint8)
+        settled(control, mask).draw(frame, mask)
+        rows.append(int(np.argmax(frame[:, :20].sum(axis=(1, 2)))))
+    assert rows == [pytest.approx(60 * S, abs=6), pytest.approx(110 * S, abs=6)]
+
+
+def test_wave_flashes_on_a_new_beat():
+    mask, control = person_mask(), ControlState(back_aura="WAVE")
+    aura = settled(control, mask, loud(3))
+    before, after = drawn(aura, mask)
+    steady = (after.astype(int) - before).sum()
+    aura.update(DT, control, mask, loud(4))
+    before, after = drawn(aura, mask)
+    assert (after.astype(int) - before).sum() > 1.1 * steady
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_lantern_dims_the_layer_to_nothing(mode):
+    mask, control = person_mask(), ControlState(back_aura=mode)
+    aura = settled(control, mask, loud())
+    gains = []
+    for lantern in (0.0, 0.5, 1.0):
+        frame = np.zeros((H, W, 3), np.uint8)
+        aura.draw(frame, mask, lantern)
+        gains.append(int(frame.sum()))
+    assert gains[0] > 1.6 * gains[1] > 0 and gains[2] == 0
+
+
+def test_scene_passes_the_lantern_level(monkeypatch):
+    engine = VirtualLightingEngine()
+    monkeypatch.setattr(engine, "apply", lambda frame, *_: frame.copy())
+    mask, control = person_mask(), ControlState(back_aura="WAVE")
+    aura, black = settled(control, mask, loud()), np.zeros((H, W, 3), np.uint8)
+    for level in (0.0, 1.0):
+        engine.lantern_level = level
+        output = main.render_scene(engine, LightOrbSystem(), ButterflyParticleSystem(), black, control,
+                                   [], DT, mask, audio_state=loud(), back_aura=aura)
+        assert output.any() == (level == 0.0)
+
+
 # --- Sahne sırası, tuş ve HUD --------------------------------------------------------------------
 
 @pytest.mark.parametrize("orb_mode", [True, False])
@@ -200,7 +263,7 @@ def test_layer_is_drawn_after_lighting_and_before_foreground(orb_mode):
     order = []
 
     class Stub:
-        status, light_source = "", None
+        status, light_source, lantern_level = "", None, 0.0
 
         def __init__(self, name):
             self.name = name
@@ -224,13 +287,13 @@ def test_layer_is_drawn_after_lighting_and_before_foreground(orb_mode):
 def test_key_cycles_modes():
     control = ControlState()
     assert control.back_aura == "OFF"
-    assert [control.cycle_back_aura() for _ in range(3)] == ["AURA", "SPECTRUM", "OFF"]
+    assert [control.cycle_back_aura() for _ in range(4)] == ["AURA", "SPECTRUM", "WAVE", "OFF"]
 
 
 @pytest.mark.parametrize("orb_mode", [True, False])
 def test_help_and_badge_are_ascii(monkeypatch, orb_mode):
     title, gestures, keys_title, keys = hud.help_lines(orb_mode)
-    assert any(line.startswith("E: back aura") for line in keys)
+    assert any(line.startswith("E: back aura") and "WAVE" in line for line in keys)
     assert "".join((title, keys_title, *gestures, *keys)).isascii()
     for mode in config.BACK_AURA_MODES:
         texts = []

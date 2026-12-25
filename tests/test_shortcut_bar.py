@@ -13,7 +13,8 @@ from recorder import load_recording
 
 W, H = config.FRAME_WIDTH, config.FRAME_HEIGHT
 SIZES = [(1920, 1080), (1280, 720), (640, 360), (480, 640), (320, 240)]
-EVERYTHING = dict(audio_on=True, vcam_on=True, recording=True, debug_on=True, help_on=True)
+EVERYTHING = dict(audio_on=True, vcam_on=True, recording=True, debug_on=True, help_on=True,
+                  particles="FIREFLY", arc_on=True)
 
 
 def labels_of(control, **flags):
@@ -136,7 +137,8 @@ def test_rare_keys_are_hidden_until_active(orb_mode):
 def test_level_labels_follow_state():
     for level, label in (("OFF", "F:Bokeh"), ("SOFT", "F:Soft"), ("STRONG", "F:Strong")):
         assert label in labels_of(ControlState(bokeh=level))
-    for mode, label in (("OFF", "E:Aura"), ("AURA", "E:Aura"), ("SPECTRUM", "E:Spec")):
+    for mode, label in (("OFF", "E:Aura"), ("AURA", "E:Aura"), ("SPECTRUM", "E:Spec"),
+                        ("WAVE", "E:Wave")):
         assert label in labels_of(ControlState(back_aura=mode))
     assert "L:Locked" in labels_of(ControlState(locked=True))
 

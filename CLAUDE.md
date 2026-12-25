@@ -18,13 +18,15 @@ Her sorumluluk ayrı modülde tutulur:
 | `detector.py` | El ve segmentasyon algılama |
 | `lighting.py` | Sanal ışık motoru |
 | `effects/` | Görsel efektler paketi; `from effects import ...` ile kullanılır |
-| `effects/common.py` | Ortak sabitler ve yardımcılar (tema rengi, parlama sprite'ı) |
-| `effects/butterfly.py` | Kelebek parçacıkları |
+| `effects/common.py` | Ortak sabitler ve yardımcılar (tema rengi, neon çizim, parlama sprite'ı) |
+| `effects/butterfly.py` | Parçacık temaları: kelebek, ateşböceği, köz, kar tanesi |
 | `effects/crystals.py` | Kristal sürüsü, hortum ve iki el arası köprü |
 | `effects/orb.py` | Işık Paslaşma topu, portal ve kuyruk |
+| `effects/plasma_arc.py` | İki el arasında titreşen fraktal plazma arkı (`Q`) |
+| `effects/light_paint.py` | Işıkla çizim: işaret parmağıyla havada neon izler (`W`) |
 | `effects/audio_mapper.py` | Sese tepki veren ışık eşlemesi |
 | `effects/audio_wave.py` | Önizlemenin sol altındaki neon ses dalgası (`M` ile ses açıkken) |
-| `effects/back_aura.py` | Kişinin arkasında kalan ses tepkili hale ve yay spektrumu |
+| `effects/back_aura.py` | Kişinin arkasında kalan ses tepkili hale, yay spektrumu ve neon dalga |
 | `colorwheel.py` | RGB renk tekeri (renk hesabı ve görseli) |
 | `regionbar.py` | Bölge düzenleme çubuğu (düğme yerleşimi, isabet testi, çizim) |
 | `audio.py` | Mikrofon analizi: seviye, Bas/Mid/Tiz bantları, bas vuruşu (sounddevice) |

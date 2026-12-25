@@ -1,4 +1,4 @@
-"""Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, ESC: çıkış."""
+"""Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, P: parçacık teması, Q: iki el arası plazma arkı, W: ışıkla çizim, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, ESC: çıkış."""
 
 import argparse
 import gc
@@ -14,7 +14,8 @@ from detector import (AsyncPersonSegmenter, GestureStateMachine, HandTracker,
 from recorder import LandmarkRecorder
 from audio import AudioReactiveAnalyzer
 from effects import (AudioLightMapper, AudioWaveVisualizer, BackAuraSystem,
-                     ButterflyParticleSystem, LightOrbSystem, theme_color)
+                     ButterflyParticleSystem, LightOrbSystem, LightPaintSystem, PlasmaArcSystem,
+                     theme_color)
 # Bir kısmı burada kullanılmaz; main.draw_hud, main.px gibi erişimler için içe aktarılı tutulur.
 from hud import (FONT, ORB_HINT, append_shortcut_bar, audio_hud_text, draw_audio_debug, draw_audio_meter,
                  draw_color_wheel, draw_debug_block, draw_framing, draw_help, draw_hold,
@@ -216,20 +217,30 @@ def set_orb_mode(orb, tracker, machine, enabled):
 
 
 def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mask=None,
-                 low_light=0.0, audio_mod=None, audio_state=None, back_aura=None):
+                 low_light=0.0, audio_mod=None, audio_state=None, back_aura=None, plasma=None,
+                 paint=None):
     """Efekt fiziğini ilerletir, kareyi aydınlatır ve efektleri çizer; temiz (HUD'suz) kareyi döndürür.
 
-    Katman sırası: aydınlatılmış arka plan, kişi arkası katman, kişi, kelebekler ve top.
-    Top önce güncellenir: çevre ışığı ve topun kendisi aynı karede aynı konumdadır.
+    Katman sırası: aydınlatılmış arka plan, kişi arkası katman, kişi, kelebekler, plazma arkı, ışıkla çizim ve top.
+    Top ve ark önce güncellenir: çevre ışığı ve kaynağı aynı karede aynı konumdadır.
     """
     butterflies.update(dt, control)
     orb.update(dt, control, hands, (frame.shape[1], frame.shape[0]))
     control.orb_status = orb.status
-    output = engine.apply(frame, control, person_mask, low_light, orb.light_source, audio_mod)
+    light = orb.light_source
+    if plasma is not None:
+        plasma.update(dt, control, hands, audio_state)
+        light = light or plasma.light_source  # tek çevre ışığı vardır, öncelik topundur
+    output = engine.apply(frame, control, person_mask, low_light, light, audio_mod)
     if back_aura is not None:
         back_aura.update(dt, control, person_mask, audio_state)
-        back_aura.draw(output, person_mask)
+        back_aura.draw(output, person_mask, engine.lantern_level)  # fener odayı karartırken söner
     butterflies.draw(output)
+    if plasma is not None:
+        plasma.draw(output)
+    if paint is not None:
+        paint.update(dt, control, hands, audio_state)
+        paint.draw(output)
     orb.draw(output, audio_state)
     return output
 
@@ -290,6 +301,8 @@ def main(argv=None):
     butterflies = ButterflyParticleSystem()
     orb = LightOrbSystem()
     back_aura = BackAuraSystem()
+    plasma = PlasmaArcSystem()
+    paint = LightPaintSystem()
     low_light_on = False
     set_orb_mode(orb, tracker, machine, args.orb)
     previous = last_effect = time.perf_counter()
@@ -346,7 +359,7 @@ def main(argv=None):
             effect_now = time.perf_counter()
             effect_dt, last_effect = effect_now - last_effect, effect_now
             output = render_scene(engine, orb, butterflies, frame, control, hands, effect_dt,
-                                  person_mask, low_light, audio_mod, audio_state, back_aura)
+                                  person_mask, low_light, audio_mod, audio_state, back_aura, plasma, paint)
 
             # Yayına iskelet, seçim çerçevesi ve HUD çizilmeden önceki temiz kare gider.
             if vcam.active:
@@ -424,7 +437,8 @@ def main(argv=None):
             if show_hud:  # kamera karesinin altına, dışına eklenir
                 preview = append_shortcut_bar(output, shortcut_items(
                     control, audio_on, vcam.active, recorder.active, show_skeleton,
-                    help_window.is_open))
+                    help_window.is_open, butterflies.theme, plasma.enabled,
+                    paint.has_strokes))
             if window_shape != preview.shape:
                 if window_shape is None:
                     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
@@ -445,6 +459,8 @@ def main(argv=None):
                 help_window.toggle(orb.enabled)
             if key in (ord("e"), ord("E")):
                 print(f"Kisi arkasi katman: {machine.state.cycle_back_aura()}")
+            if key in (ord("q"), ord("Q")):
+                print(f"Plazma arki: {'ACIK' if plasma.toggle() else 'KAPALI'}")
             if key in (ord("f"), ord("F")):
                 print(f"Arka plan bulanikligi: {machine.state.cycle_bokeh()}")
             if key in (ord("g"), ord("G")):
@@ -478,6 +494,7 @@ def main(argv=None):
                     orb.cycle_color()
                 elif key in (ord("x"), ord("X")):
                     orb.clear()
+                    plasma.close()
                 elif key in (ord("l"), ord("L")):
                     orb.toggle_grip()
             else:
@@ -487,6 +504,12 @@ def main(argv=None):
                     machine.adjust_dimmer(0.10)
                 if key in (ord("-"), ord("_")):
                     machine.adjust_dimmer(-0.10)
+                if key in (ord("p"), ord("P")):
+                    machine.notify(f"PARTICLES: {butterflies.cycle_theme()}")
+                if key in (ord("w"), ord("W")):
+                    print(f"Isikla cizim: {machine.state.cycle_paint()}")
+                if key in (ord("x"), ord("X")) and machine.state.painting:
+                    paint.clear()
                 if key in (ord("o"), ord("O")):
                     machine.toggle_lights()
                 if key in (ord("l"), ord("L")):
@@ -500,7 +523,10 @@ def main(argv=None):
                 if key in (ord("r"), ord("R")):
                     machine.clear_rois()
                 if key in (ord("u"), ord("U")):
-                    machine.undo()
+                    if machine.state.painting and paint.undo_stroke():
+                        machine.notify("UNDO STROKE")
+                    else:
+                        machine.undo()
             if key in (ord("v"), ord("V")):
                 want_vcam = not vcam.active  # açma bir sonraki karede yapılır
                 if not want_vcam:

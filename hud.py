@@ -328,11 +328,13 @@ def help_lines(orb_mode):
             "VICTORY 0.35s in tornado: fling out",
             "FIST 0.35s in tornado: gather to orb",
             "C in swarm/tornado: prism theme",
+            "Pinch both hands 0.35s: PLASMA ARC   FIST 0.35s: arc off",
             "THREE fingers 0.75s: switch to LIGHTING",
         ], "KEYS", [
-            "C: orb color   L: grip toggle   X: clear orb",
+            "C: orb color   L: grip toggle   X: clear orb + arc",
+            "Q: plasma arc between two hands",
             "M: audio light   A: style   S: source SYS/MIC",
-            "E: back aura OFF/AURA/SPECTRUM (behind you)",
+            "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
             "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
             "T: switch mode   V: virtual cam   B: record hands",
             "D: debug/skeleton   H: hide HUD   K/?: help   ESC: quit",
@@ -344,13 +346,17 @@ def help_lines(orb_mode):
         "Open + INDEX: color wheel   INDEX + thumb: dimmer",
         "VICTORY 0.35s: next mode   VICTORY x2: sync",
         "OK 0.7s: delete region   SHAKA: lock",
-        "FIST 2s: lantern   Butterfly (2 hands): butterflies",
+        "Light paint (W): INDEX draws, other pose lifts pen",
+        "FIST 2s: lantern   Butterfly (2 hands): particles",
         "THREE fingers 0.75s: switch to ORB PASS",
     ], "KEYS", [
         "Tab/1-9: select region   Z: delete   R: clear all   U: undo",
         "M: audio light   A: style   S: source SYS/MIC",
-        "E: back aura OFF/AURA/SPECTRUM (behind you)",
+        "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
         "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
+        "P: particles BUTTERFLY/FIREFLY/EMBERS/SNOW",
+        "Q: plasma arc between two hands",
+        "W: light paint OFF/FADE/HOLD   X: clear   U: undo stroke",
         "N: next light mode   +/-: brightness   O: lights off",
         "L: lock   T: switch mode   V: virtual cam",
         "B: record hands   D: debug   H: hide HUD   K/?: help   ESC: quit",
@@ -358,18 +364,20 @@ def help_lines(orb_mode):
 
 
 def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debug_on=False,
-                   help_on=False):
+                   help_on=False, particles="BUTTERFLY", arc_on=False, has_paint=False):
     """Alt şeridin grupları; her grup (yazı, durum) listesidir.
 
     Durum: True açık, False kapalı, None tek seferlik komut, "REC" kayıt sürüyor.
-    B ve D yalnızca açıkken görünür; U ve ESC yalnızca yardım panelindedir.
+    B, D, Q ve W yalnızca açıkken, çizim X'i yalnızca çizgi varken, P yalnızca kelebek dışı temada görünür; U ve ESC yalnızca yardım panelindedir.
     """
     bokeh, aura = control.bokeh, control.back_aura
     effects = [("F:Bokeh" if bokeh == "OFF" else f"F:{bokeh.capitalize()}", bokeh != "OFF"),
-               ("E:Spec" if aura == "SPECTRUM" else "E:Aura", aura != "OFF"),
+               ({"SPECTRUM": "E:Spec", "WAVE": "E:Wave"}.get(aura, "E:Aura"), aura != "OFF"),
                ("G:Rim", control.split_rim), ("M:Audio", audio_on)]
     if audio_on:  # yalnızca ses açıkken çalışan tuşlar
         effects += [("A:Style", None), ("S:Source", None)]
+    if arc_on:
+        effects.append(("Q:Arc", True))
     system = [("V:VCam", vcam_on), ("H:HUD", None), ("K:Help", help_on)]
     if recording:
         system.append(("B:Rec", "REC"))
@@ -379,6 +387,12 @@ def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debu
         return [[("C:Color", None), ("L:Grip", None), ("X:Clear", None)], effects,
                 [("T:Light", None)] + system]
     groups = [[("N:Mode", None), ("+/-:Dim", None), ("O:Off", control.lights_off)], effects]
+    if particles != "BUTTERFLY":
+        effects.append((f"P:{particles.capitalize()}", True))
+    if control.painting:
+        effects.append((f"W:{control.paint_mode.capitalize()}", True))
+        if has_paint:
+            effects.append(("X:Clear", None))
     if control.regions:
         groups.append([("Tab/1-9:Reg", None), ("Z:Del", None), ("R:Clear", None)])
     lock = ("L:Locked" if control.locked else "L:Lock", control.locked)
@@ -402,7 +416,7 @@ def _bar_layout(groups, width):
     room = width - 2 * px(10)
     size, rows = 0.45, [groups]
     while size > 0.38 and row_width(groups, size) > room:
-        size -= 0.01
+        size = round(size - 0.01, 2)
     if row_width(groups, size) > room:
         # Satırların en genişi en dar olacak grup sınırından bölünür.
         split = min(range(1, len(groups)), key=lambda i: max(row_width(groups[:i], 0.4),
