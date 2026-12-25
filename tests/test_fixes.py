@@ -81,7 +81,7 @@ def hand_at(x, y, fingers=(False, False, False, False, False)):
 
 
 # ---------------------------------------------------------------------------------------------
-# 1) effects.py: ses aynı karede fiziğe, beat_id tekil vuruş, M kapanınca nötr
+# 1) effects/orb.py, effects/crystals.py: ses aynı karede fiziğe, beat_id tekil vuruş, M kapanınca nötr
 # ---------------------------------------------------------------------------------------------
 
 def test_set_audio_reaches_swarm_physics_without_draw():
@@ -163,7 +163,7 @@ def test_dead_code_removed():
 
 
 # ---------------------------------------------------------------------------------------------
-# 1) effects.py: ön plan ROI, bokeh görünürlüğü, çizim süresi
+# 1) effects/crystals.py: ön plan ROI, bokeh görünürlüğü, çizim süresi
 # ---------------------------------------------------------------------------------------------
 
 def drawn_bbox(frame):

@@ -173,6 +173,10 @@ class ButterflyParticleSystem:
         self._theme = (self._theme + 1) % len(config.PARTICLE_THEMES)
         return self.theme
 
+    def set_theme(self, name):
+        """Adı verilen temaya geçer (preset yükleme); havadaki parçacıklar kendi temasında kalır."""
+        self._theme = config.PARTICLE_THEMES.index(name)
+
     def clear(self):
         self._count = 0
         self._carry = 0.0

@@ -238,10 +238,11 @@ _SPOT_LOOK = _SpotLook()
 class _Layer:
     """Tek bir bölgenin görünümü ve yumuşak kenarlı 1/4 maskesi."""
 
-    def __init__(self, target, look, visible_now):
+    def __init__(self, geometry, target, look):
+        self.geometry = geometry  # target'ın çizildiği (bbox, shape)
         self.target = target
         self.look = look
-        self.mask = target.copy() if visible_now else np.zeros_like(target)
+        self.mask = np.zeros_like(target)  # taban ışığının üzerinde yumuşakça belirir
         self.alive = True
 
 
@@ -249,8 +250,7 @@ class VirtualLightingEngine:
     def __init__(self):
         start = ControlState()
         self.base = _Look(config.MODES[0], start.dimmer, False)
-        self.base_weight = 1.0  # tüm kare görünümünün ağırlığı; bölge varken 0'a iner
-        self.layers = {}  # (id, bbox) -> _Layer, oluşturulma sırasıyla
+        self.layers = {}  # bölge id -> _Layer, oluşturulma sırasıyla
         self.spot_intensity = 0.0
         self.spot_position = (config.FRAME_WIDTH / 2, config.FRAME_HEIGHT / 2)
         self._spot_lut = byte_lut(config.SPOT_GAMMA, config.SPOT_TINT)
@@ -277,7 +277,8 @@ class VirtualLightingEngine:
         zamansal gürültü süzgeci ve gölge kaldıran screen katkısı devreye girer.
         control.split_rim: kişinin sol ve sağ kenarı modun iki ayrı rengiyle aydınlanır.
         control.bokeh: config.BACKGROUND_BLUR kademesi; kişi net kalır, arka plan bulanıklaşır.
-        control.regions boş değilse efektler yalnızca bölgelerde görünür.
+        Sahnenin kendi ışığı (arka plan hedefi) her zaman tüm kareye uygulanır. Etkin bölgeler ham
+        kareden ayrıca aydınlatılır ve kendi maskelerinde onun yerine geçer; ışıklar üst üste binmez.
         orb: (x, y, (B, G, R), yoğunluk) hareketli radyal ışık kaynağı (Işık Paslaşma topu)
         veya None; çevresindeki yüzleri ve elleri gerçekten aydınlatır.
         audio: effects.AudioMod veya None; parlaklığı kullanıcının ayarı etrafında çarpar,
@@ -295,16 +296,8 @@ class VirtualLightingEngine:
         edge = self._prepare_person(person_mask)
         full = (0, 0, width // config.MASK_SCALE, height // config.MASK_SCALE)
 
-        if self.base_weight >= 1.0:
-            output = np.empty_like(frame)
-            self._render(frame, self.base, full, person_mask, edge, output)
-        else:
-            output = frame.copy()
-            if self.base_weight > 0.0:
-                self._render(frame, self.base, full, person_mask, edge, self._lit)
-                cv2.addWeighted(
-                    self._lit, self.base_weight, output, 1.0 - self.base_weight, 0.0, dst=output
-                )
+        output = np.empty_like(frame)
+        self._render(frame, self.base, full, person_mask, edge, output)
 
         # out = out * (1 - mask_i) + lit_i * mask_i
         for layer in self.layers.values():
@@ -457,13 +450,8 @@ class VirtualLightingEngine:
         cv2.blendLinear(output[area], self._lit[area], self._inverse[area], alpha, dst=output[area])
 
     def _apply_spot(self, frame, output):
-        """Spot tüm görünümlerin üstüne gelir ve yalnızca ışık alan alanlarda görünür."""
+        """Spot tüm görünümlerin üstüne gelir."""
         mask = self._spot_mask()
-        if self.base_weight < 1.0:
-            lit_area = np.full_like(mask, self.base_weight)
-            for layer in self.layers.values():
-                lit_area += (1.0 - lit_area) * layer.mask
-            mask *= lit_area
         rect = self._visible_rect(mask)
         if rect is None:
             return
@@ -640,8 +628,8 @@ class VirtualLightingEngine:
             layer.alive = False
         for index, region in enumerate(control.regions):
             if not region.enabled:
-                continue  # kapalı bölge: ışık yok (ses modunda da); katman söner, ayarlar korunur
-            key = (region.id, region.bbox)
+                continue  # kapalı bölge: katman söner ve altındaki arka plan ışığı görünür, ayarlar korunur
+            geometry = (region.bbox, region.shape)
             mode = resolve_mode(control, region)
             brightness = region.brightness
             if audio is not None:
@@ -649,14 +637,16 @@ class VirtualLightingEngine:
                     mode = custom_mode(audio.color)
                 if index < len(audio.region_mult):
                     brightness = _audio_brightness(brightness, audio.region_mult[index])
-            layer = self.layers.get(key)
+            layer = self.layers.get(region.id)
             if layer is None:
-                # Tam kareden ilk bölgeye geçerken bölgenin içi sönüp yanmasın.
-                layer = self.layers[key] = _Layer(
-                    self._target_mask(region.bbox),
+                layer = self.layers[region.id] = _Layer(
+                    geometry, self._target_mask(*geometry),
                     _Look(mode, brightness, control.lights_off, control.split_rim),
-                    visible_now=self.base_weight >= 1.0,
                 )
+            elif layer.geometry != geometry:
+                layer.geometry, layer.target = geometry, self._target_mask(*geometry)
+                if control.transforming_id == region.id:
+                    layer.mask = layer.target.copy()  # sürüklerken ışık bölgeyi gecikmesiz izler
             layer.alive = True
             layer.look.update(mode, brightness, control.lights_off, alpha, control.split_rim)
 
@@ -666,16 +656,18 @@ class VirtualLightingEngine:
             if not layer.alive and layer.mask.max() <= _VISIBLE:
                 del self.layers[key]
 
-        goal = 0.0 if control.regions else 1.0
-        self.base_weight = _ema(self.base_weight, goal, config.EMA_ROI)
-        if abs(self.base_weight - goal) < _VISIBLE:
-            self.base_weight = goal
-
-    def _target_mask(self, bbox):
+    def _target_mask(self, bbox, shape="rect"):
         small = (self._size[1] // config.MASK_SCALE, self._size[0] // config.MASK_SCALE)
         target = np.zeros(small, np.float32)
-        x1, y1, x2, y2 = (round(v / config.MASK_SCALE) for v in bbox)
-        target[y1:y2 + 1, x1:x2 + 1] = 1.0
+        if shape == "ellipse":
+            x1, y1, x2, y2 = (v / config.MASK_SCALE for v in bbox)
+            unit = 16  # cv2.ellipse alt piksel hassasiyeti: 2^4
+            center = (round((x1 + x2) / 2 * unit), round((y1 + y2) / 2 * unit))
+            axes = (round((x2 - x1) / 2 * unit), round((y2 - y1) / 2 * unit))
+            cv2.ellipse(target, center, axes, 0, 0, 360, 1.0, -1, cv2.LINE_8, 4)
+        else:
+            x1, y1, x2, y2 = (round(v / config.MASK_SCALE) for v in bbox)
+            target[y1:y2 + 1, x1:x2 + 1] = 1.0
         return cv2.GaussianBlur(target, (0, 0), config.ROI_FEATHER_SIGMA)
 
     @staticmethod

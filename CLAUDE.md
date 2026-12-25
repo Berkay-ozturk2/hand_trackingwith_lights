@@ -14,6 +14,8 @@ Her sorumluluk ayrı modülde tutulur:
 | Modül | Sorumluluk |
 |---|---|
 | `main.py` | Kamera döngüsü, komut satırı ve klavye/mod yönetimi |
+| `cli.py` | Komut satırı argümanları; `config`ten önce okunur, çözünürlük ölçekli sabitleri belirler |
+| `kamera_baslatici.pyw`, `Kamera Baslat.bat` | Terminalsiz başlatıcı; depo dışındaki kök klasörde yalnızca bunları çağıran yönlendiriciler vardır |
 | `hud.py` | Önizleme çizimleri: durum kapsülü, alt kısayol şeridi, yardım penceresi, bölge ve debug göstergeleri |
 | `detector.py` | El ve segmentasyon algılama |
 | `lighting.py` | Sanal ışık motoru |
@@ -28,21 +30,23 @@ Her sorumluluk ayrı modülde tutulur:
 | `effects/audio_wave.py` | Önizlemenin sol altındaki neon ses dalgası (`M` ile ses açıkken) |
 | `effects/back_aura.py` | Kişinin arkasında kalan ses tepkili hale, yay spektrumu ve neon dalga |
 | `colorwheel.py` | RGB renk tekeri (renk hesabı ve görseli) |
-| `regionbar.py` | Bölge düzenleme çubuğu (düğme yerleşimi, isabet testi, çizim) |
+| `regionbar.py` | Bölge düzenleme çubuğu: güç, şekil, taşıma, boyut, sil (düğme yerleşimi, isabet testi, çizim) |
 | `audio.py` | Mikrofon analizi: seviye, Bas/Mid/Tiz bantları, bas vuruşu (sounddevice) |
 | `recorder.py` | Gerçek MediaPipe landmark kaydı (JSON) ve kayıttan oynatma |
+| `presets.py` | Sahne presetleri: `F1-F5` yükler, `Shift+F1-F5` kaydeder (`presets/slot_N.json`), tuş çözümü |
 | `virtual_cam.py` | Sanal kamera çıkışı |
 | `config.py` | Ayarlar |
 
 ## Performans ve Görüntü Kuralı
 
 - 1280x720 çözünürlükte minimum 25-30 FPS hedeflenir.
-- `cv2.putText` Türkçe karakterleri (`ş, ğ, ü, ö, ç, ı`) `???` olarak bozar. Kamera üzerindeki tüm HUD yazılarında yalnızca İngilizce/ASCII karakter kullan (`Isiklar Kapali`, `Dogal Isik` gibi).
+- `cv2.putText` Türkçe karakterleri (`ş, ğ, ü, ö, ç, ı`) `???` olarak bozar. Kamera üzerindeki tüm HUD yazılarında yalnızca İngilizce/ASCII karakter kullan (`Isiklar Kapali`, `Dogal Isik` gibi). Ayrı yardım penceresi bunun dışındadır: Pillow ve Segoe UI ile, emojili çizilir.
 
 ## Testler
 
 - Kamera ve mikrofon açmadan çalışır: sanal ortamın Python'u ile `python -m pytest` (pytest yoksa önce `pip install -r requirements-dev.txt`); süre testleri hariç: `python -m pytest -m "not perf"`
-- `tests/` altında hareket sınıflandırma, durum makinesi (örnek kayıtla uçtan uca), landmark kaydı, iki elli hortum köprüsü ve ışık motoru performansı (1280x720, p95 < 33 ms) testleri var.
+- `tests/` altında hareket sınıflandırma, durum makinesi (örnek kayıtla uçtan uca), landmark kaydı, efekt katmanları, bölge düzenleme, presetler, arayüz, komut satırı ve başlatıcı testleri var; dosya dosya kapsam `README.md` içindedir.
+- Süre testleri (`perf`, 1280x720 p95): `test_performance.py` ışık motoru (33 ms), `test_perf_layers.py` katmanlar (8 ms) ve birleşik kare (33 ms), ayrıca `test_fixes.py` ve `test_tornado_bridge.py` içinde kristal çizimi. Eşikler gevşetilmez.
 - Örnek kayıt: `recordings/hand_session_20261215_205331.json`; yeni kayıtlar `.gitignore` ile repo dışında tutulur.
 - Kod değişikliği, testler geçince biter.
 - `main.py` kamerayı açıp `cv2.imshow` ile sonsuz döngüye girer; doğrulama için çalıştırılmaz.

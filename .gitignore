@@ -20,6 +20,15 @@ gemini_mcp.py
 recordings/*
 !recordings/hand_session_20261215_205331.json
 
+# Sahne presetleri (F1-F5) kişiseldir
+presets/*.json
+presets/*.tmp
+
+# Başlatıcının tercihleri ve kayıtları
+launcher_prefs.json
+kamera_baslatici.log
+kamera_baslatici_hata.txt
+
 # Editör / IDE
 .vscode/
 .idea/

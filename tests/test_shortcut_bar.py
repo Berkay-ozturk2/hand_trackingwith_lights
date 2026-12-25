@@ -115,7 +115,7 @@ def test_groups_of_each_mode():
 
 
 def test_region_keys_only_when_a_region_exists():
-    region_keys = {"Tab/1-9:Reg", "Z:Del", "R:Clear"}
+    region_keys = {"Tab/0-9:Reg", "Z:Del", "R:Clear"}
     assert not region_keys & set(labels_of(ControlState()))
     assert region_keys <= set(labels_of(with_region()))
     assert not region_keys & set(labels_of(with_region(orb_mode=True)))
@@ -201,6 +201,7 @@ class Windows:
 
     def __init__(self):
         self.rects, self.images, self.opened = {}, {}, []
+        self.mouse = None  # ana pencerenin fare işlevi
 
     def open(self, name, *_):
         self.opened.append(name)
@@ -297,14 +298,16 @@ def run_main(monkeypatch, keys, args=(), windows=None, hands=(), frames=None):
         key = next(keys)
         return (key() or 255) if callable(key) else key
 
+    monkeypatch.setattr(main, "screen_info", lambda: (1.0, 1920, 1040))
     monkeypatch.setattr(cv2, "namedWindow", windows.open)
     monkeypatch.setattr(cv2, "resizeWindow", resize)
     monkeypatch.setattr(cv2, "getWindowImageRect", windows.rect)
     monkeypatch.setattr(cv2, "getWindowProperty", lambda name, _: float(name in windows.rects))
     monkeypatch.setattr(cv2, "destroyWindow", windows.close)
     monkeypatch.setattr(cv2, "destroyAllWindows", windows.rects.clear)
+    monkeypatch.setattr(cv2, "setMouseCallback", lambda name, function: setattr(windows, "mouse", function))
     monkeypatch.setattr(cv2, "imshow", show)
-    monkeypatch.setattr(cv2, "waitKey", wait_key)
+    monkeypatch.setattr(cv2, "waitKeyEx", wait_key)
     main.main(list(args))
     return sent, shown, resized
 
@@ -348,6 +351,7 @@ def test_light_keys_are_ignored_in_orb_mode(monkeypatch):
 @pytest.mark.parametrize("orb_mode", [True, False])
 def test_help_window_text_fits(monkeypatch, size, orb_mode):
     drawn = record_text(monkeypatch)
+    monkeypatch.setattr(hud, "_help_fonts", lambda _: None)  # cv2 yedek yolu; Pillow: test_help_window.py
     image = hud.render_help_window(orb_mode, size)
     assert image.shape == (size[1], size[0], 3) and image.dtype == np.uint8
     title, gestures, keys_title, keys = hud.help_lines(orb_mode)

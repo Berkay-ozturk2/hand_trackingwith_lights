@@ -7,7 +7,7 @@ import hud
 import main
 from audio import AudioState
 from detector import ControlState, Gesture, GestureStateMachine, HandState
-from effects import ButterflyParticleSystem, LightOrbSystem, LightPaintSystem
+from effects import ButterflyParticleSystem, LightOrbSystem, LightPaintSystem, PlasmaArcSystem
 from lighting import VirtualLightingEngine
 from test_shortcut_bar import SIZES, Windows, record_text, run_main
 
@@ -358,14 +358,19 @@ def test_x_and_u_edit_the_canvas_first(monkeypatch):
     assert log == [(2, 0), (1, 0), (0, 0), (0, 1), (0, 1), (0, 2)]
 
 
-def test_x_in_orb_mode_clears_only_the_orb(monkeypatch):
+def test_x_in_orb_mode_clears_orb_arc_and_paint(monkeypatch):
     machine, paint, _ = patched(monkeypatch)
-    cleared = []
+    arc, cleared, log = PlasmaArcSystem(), [], []
+    monkeypatch.setattr(main, "PlasmaArcSystem", lambda: arc)
     monkeypatch.setattr(main.LightOrbSystem, "clear", lambda self: cleared.append(True))
-    run_main(monkeypatch, [ord("w"), ord("w"), lambda: stroke(paint, machine.state), ord("x"), ord("w"),
-                           ord("w"), ord("w"), lambda: stroke(paint, machine.state), ord("t"), ord("x"),
-                           ord("w"), 255], windows=Windows())
-    assert cleared == [True] and len(paint.strokes) == 1 and machine.state.paint_mode == "HOLD"
+    look = lambda: log.append((len(cleared), arc.enabled, len(paint.strokes)))
+    run_main(monkeypatch, [ord("w"), ord("w"), lambda: stroke(paint, machine.state), ord("q"), ord("t"), look,
+                           ord("x"), look, lambda: stroke(paint, machine.state), ord("X"), look, 255],
+             windows=Windows())
+    assert log[0] == (0, True, 1)  # mod değişince ark ve izler ekranda kalır
+    assert log[1][0] == 1 and log[1][1:] == (False, 0)
+    assert log[2][0] == 2 and log[2][2] == 0
+    assert machine.state.orb_mode and machine.state.paint_mode == "HOLD"  # çizim modu değişmez
 
 
 def test_bar_and_help_texts():

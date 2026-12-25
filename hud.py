@@ -1,7 +1,7 @@
 """Önizleme çizimleri: durum kapsülü, alt kısayol şeridi, yardım penceresi, bölge ve ilerleme göstergeleri, debug yazıları.
 
 Yalnızca önizleme penceresine çizilir; sanal kameraya giden kare bunlardan önce gönderilir.
-Yazılar yalnızca ASCII (cv2.putText sınırı).
+Kamera üstündeki yazılar yalnızca ASCII (cv2.putText sınırı); ayrı yardım penceresi Pillow ile çizilir.
 """
 
 import unicodedata
@@ -9,6 +9,11 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # yardım penceresi cv2.putText ile çizilir
+    Image = ImageDraw = ImageFont = None
 
 import colorwheel
 import config
@@ -29,6 +34,10 @@ BAR_HEIGHT = 38  # alt kısayol şeridi, 720p pikseli
 BAR_COLORS = {True: (90, 230, 255), False: (110, 110, 110), None: (175, 175, 175),
               "REC": (80, 80, 255)}  # açık, kapalı, komut, kayıt
 BAR_LINE = (70, 70, 70)  # üst kenar ve grup ayırıcıları
+# Yardım penceresi, Pillow renkleri (R, G, B)
+HELP_BACK, HELP_TITLE, HELP_TEXT = (24, 25, 29), (255, 255, 255), (222, 224, 230)
+HELP_ACCENT = (255, 205, 100)  # tuş adları, KEYS başlığı ve renksiz emoji fontunda emojiler
+HELP_BADGE, HELP_LINE = (52, 56, 68), (78, 82, 94)
 
 
 def px(value):
@@ -66,11 +75,11 @@ def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
     status, dot = ("LOCKED", LOCKED_DOT) if locked else ("ACTIVE", ACTIVE_DOT)
     status += (" | ORB PASS (PORTAL)" if "PORTAL" in control.orb_status else " | ORB PASS (TORNADO)" if "TORNADO" in control.orb_status else " | ORB PASS (CRYSTALS)" if "CRYSTALS" in control.orb_status else " | ORB PASS") if orb_mode else (" | LIGHTING (LANTERN)" if control.lantern else " | LIGHTING")
     region = control.selected
-    name = resolve_mode(control, region).name
+    custom = (region or control).custom_rgb is not None and not control.lights_off
+    name = "RGB" if custom else resolve_mode(control, region).name
     level = round((region.brightness if region else control.dimmer) * 100)
-    if region:
-        name = f"#{region.id} {name}"
-    title = f"{status}   {name} | {level}%"
+    target = f"Reg #{region.id}" if region else "BG"  # mod, renk ve parlaklık tuşlarının hedefi
+    title = f"{status}   {target} | {name} | {level}%"
     rate = f"{fps:.0f} FPS"
     regions = len(control.regions)
     badges = ((control.orb_status, control.orb_status.startswith("ORB PASS:")),
@@ -140,10 +149,47 @@ def draw_framing(frame, rect, progress):
     put_text(frame, f"Framing ROI... {round(progress * 100)}%", (x1, text_y), 0.55, color)
 
 
-def draw_regions(frame, regions, selected_idx, editing_id=None):
+def _region_outline(frame, region, grow, color, thickness):
+    """Bölgenin şekline göre dikdörtgen ya da elips çizgisi; grow piksel dışarıdan."""
+    x1, y1, x2, y2 = region.bbox
+    if region.shape == "ellipse":
+        cv2.ellipse(frame, ((x1 + x2) // 2, (y1 + y2) // 2),
+                    ((x2 - x1) // 2 + grow, (y2 - y1) // 2 + grow), 0, 0, 360, color, thickness, cv2.LINE_AA)
+    else:
+        cv2.rectangle(frame, (x1 - grow, y1 - grow), (x2 + grow, y2 + grow), color, thickness, cv2.LINE_AA)
+
+
+MOVE_COLOR, RESIZE_COLOR = (255, 200, 60), (40, 140, 255)  # açık mavi, turuncu
+
+
+def _center_mark(frame, bbox, resizing):
+    """MOVE: dört yöne oklar (yer serbest). RESIZE: çember içinde artı (merkez kilitli)."""
+    x, y = (bbox[0] + bbox[2]) // 2, (bbox[1] + bbox[3]) // 2
+    reach = px(13 if resizing else 20)
+    for tone, thickness in (((30, 30, 30), 5), (RESIZE_COLOR if resizing else MOVE_COLOR, 2)):
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            tip = (x + dx * reach, y + dy * reach)
+            if resizing:
+                cv2.line(frame, (x, y), tip, tone, px(thickness), cv2.LINE_AA)
+            else:
+                cv2.arrowedLine(frame, (x, y), tip, tone, px(thickness), cv2.LINE_AA, tipLength=0.4)
+        if resizing:
+            cv2.circle(frame, (x, y), reach, tone, px(thickness), cv2.LINE_AA)
+
+
+def edit_notice(control):
+    """MOVE/RESIZE sürerken üst ortada duran yazı (ASCII); ikisi de kapalıysa boş."""
+    if control.resizing_region_id is not None:
+        return f"RESIZING #{control.resizing_region_id}: 2 HANDS"
+    return "" if control.moving_region_id is None else f"MOVING #{control.moving_region_id}: 1 HAND"
+
+
+def draw_regions(frame, regions, selected_idx, editing_id=None, moving_id=None, handles=True, resizing_id=None):
     """Bölge çerçeveleri; seçili olan vurgulu, düzenleme odağındaki parlak ve EDITING etiketli.
 
-    Yalnızca önizlemeye çizilir.
+    moving_id, resizing_id: MOVE/RESIZE modundaki bölge; kendi renginde ve merkez işaretiyle çizilir.
+    handles: seçili bölgede fareyle tutulan köşe noktaları ve kenar
+    ortası çizgileri. Yalnızca önizlemeye çizilir.
     """
     for idx, region in enumerate(regions):
         x1, y1, x2, y2 = region.bbox
@@ -152,28 +198,44 @@ def draw_regions(frame, regions, selected_idx, editing_id=None):
         color = (255, 255, 255) if editing else SELECTED if chosen else (150, 200, 150)
         if not region.enabled:
             color = (200, 200, 200) if editing else (110, 110, 110)  # kapalı bölge: soluk gri
-        if editing:
-            cv2.rectangle(frame, (x1 - px(3), y1 - px(3)), (x2 + px(3), y2 + px(3)), SELECTED,
-                          px(2), cv2.LINE_AA)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, px(5 if editing else 3 if chosen else 1),
-                      cv2.LINE_AA)
+        moving, resizing = region.id == moving_id, region.id == resizing_id
+        if moving or resizing:
+            color = RESIZE_COLOR if resizing else MOVE_COLOR
+            _region_outline(frame, region, px(3), (255, 255, 255), px(1))
+        elif editing:
+            _region_outline(frame, region, px(3), SELECTED, px(2))
+        _region_outline(frame, region, 0, color, px(5 if editing else 3 if chosen else 1))
+        if moving or resizing:
+            _center_mark(frame, region.bbox, resizing)
+        if handles and (editing or chosen) and not moving:  # taşırken boyut kilitli: tutamak yok
+            for (across, down), (x, y) in regionbar.handles(region.bbox).items():
+                if across and down:
+                    cv2.circle(frame, (x, y), px(7), (40, 40, 40), -1, cv2.LINE_AA)
+                    cv2.circle(frame, (x, y), px(5), SELECTED, -1, cv2.LINE_AA)
+                    continue
+                reach_x, reach_y = (0, px(12)) if across else (px(12), 0)  # kenar boyunca uzanan kapsül
+                for tone, thickness in (((40, 40, 40), 11), (SELECTED, 6)):
+                    cv2.line(frame, (x - reach_x, y - reach_y), (x + reach_x, y + reach_y), tone,
+                             px(thickness), cv2.LINE_AA)
         label = (f"#{region.id} EDITING" if editing
                  else f"#{region.id} [SELECTED]" if chosen else f"#{region.id}")
         if not region.enabled:
             label = f"#{region.id} OFF"
+        if moving or resizing:
+            label = f"#{region.id} {'RESIZING' if resizing else 'MOVING'}"
         for tone, thickness in (((0, 0, 0), 3), (color, 1)):  # koyu gölge: parlak zeminde okunur
             put_text(frame, label, (x1 + px(8), y1 + px(20)), 0.5, tone, thickness)
 
 
 def draw_hover(frame, point, progress, leaving=False):
-    """İşaret ucunda bölge odağı dolum halkası; leaving: boşlukta, odaktan çıkış. Yalnızca önizleme."""
+    """İşaret ucunda bölge odağı dolum halkası; leaving: boşlukta, arka plana geçiş. Yalnızca önizleme."""
     center = (int(point[0]), int(point[1]))
     size = (px(16), px(16))
     color = (90, 140, 255) if leaving else SELECTED
     cv2.circle(frame, center, px(16), (70, 70, 70), px(3), cv2.LINE_AA)
     cv2.ellipse(frame, center, size, -90, 0, 360 * progress, color, px(3), cv2.LINE_AA)
     if leaving:
-        put_text(frame, "EXIT EDIT", (center[0] + px(24), center[1] + px(5)), 0.45, color)
+        put_text(frame, "BACKGROUND", (center[0] + px(24), center[1] + px(5)), 0.45, color)
 
 
 def draw_region_toolbar(frame, control):
@@ -311,56 +373,89 @@ def draw_debug_block(frame, hand):
         put_text(frame, text, (x + px(10), y + px(18) + index * gap), scale, color)
 
 
+# Yardım içeriği. Hareketler: satır başına (emoji, ASCII açıklama) girdileri. Emojiler tek kod noktasıdır:
+# Pillow, birleşik olanları (3️⃣ gibi) boş kutuyla çizer.
+_ORB_GESTURES = (
+    (("✋", "Open palm 0.3s: orb appears in hand"),),
+    (("💨", "Swipe fast toward other hand: throw"),),
+    (("👐", "Other hand open near orb: catch"),),
+    (("✊", "Fist: grip orb (hold it)"),),
+    (("🖐", "5 fingers wide 0.8s: PORTAL form"),),
+    (("✊", "Fist 0.25s in portal: back to orb"),),
+    (("✌", "VICTORY 0.35s while holding: CRYSTAL SWARM"),),
+    (("👋", "Swarm: move hand to steer, swipe to fling"),),
+    (("✊", "FIST 0.35s in swarm: gather back to orb"),),
+    (("🌀", "FIVE wide 0.35s in swarm: CRYSTAL TORNADO"),),
+    (("✌", "VICTORY 0.35s in tornado: fling out"),),
+    (("✊", "FIST 0.35s in tornado: gather to orb"),),
+    (("💎", "C in swarm/tornado: prism theme"),),
+    (("🤏", "Pinch both hands 0.35s: PLASMA ARC"), ("✊", "FIST 0.35s: arc off"),),
+    (("🤟", "THREE fingers 0.75s: switch to LIGHTING"),),
+)
+_ORB_KEYS = (
+    "C: orb color   L: grip toggle   X: clear orb + arc + paint",
+    "Q: plasma arc between two hands",
+    "M: audio light   A: style   S: source SYS/MIC",
+    "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
+    "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
+    "F1-F5: load scene preset   Shift+F1-F5: save scene",
+    "T: switch mode   V: virtual cam   B: record hands",
+    "D: debug/skeleton   H: hide HUD   K/?: help   ESC: quit",
+)
+_LIGHT_GESTURES = (
+    (("✋", "Open palm: spot light follows hand"),),
+    (("☝", "INDEX hold 0.6s on region: edit (power/shape/move/resize/X)"),),
+    (("👋", "MOVE button: 1 hand moves, size stays"),),
+    (("👐", "RESIZE button: 2 hands set width/height, center stays"),),
+    (("✊", "MOVE/RESIZE done: hold still 0.6s or FIST"),),
+    (("🤏", "Pinch x2 (two hands): draw a region"),),
+    (("🎨", "Open + INDEX: color wheel"), ("☝", "INDEX + thumb: dimmer"),),
+    (("✌", "VICTORY 0.35s: next mode"), ("✌", "VICTORY x2: sync"),),
+    (("👌", "OK 0.7s: delete region"), ("🤙", "SHAKA: lock"),),
+    (("✏", "Light paint (W): INDEX draws, other pose lifts pen"),),
+    (("🔦", "FIST 2s: lantern"), ("🦋", "Butterfly (2 hands): particles"),),
+    (("🤟", "THREE fingers 0.75s: switch to ORB PASS"),),
+)
+_LIGHT_KEYS = (
+    "MOUSE on region: drag to move, corner/side handle to resize",
+    "SHIFT+corner: keep ratio   CLICK on empty area: background",
+    "WHEEL on region: resize   SHIFT+WHEEL: width   CTRL+WHEEL: height",
+    "ARROWS: move region   SHIFT+ARROWS: width/height",
+    "0: background   1-9: region   Tab: next target",
+    "Z: delete region   R: clear all   U: undo",
+    "M: audio light   A: style   S: source SYS/MIC",
+    "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
+    "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
+    "P: particles BUTTERFLY/FIREFLY/EMBERS/SNOW",
+    "Q: plasma arc between two hands",
+    "W: light paint OFF/FADE/HOLD   X: clear   U: undo stroke",
+    "N: next light mode   +/-: brightness   O: lights off",
+    "F1-F5: load scene preset   Shift+F1-F5: save scene",
+    "L: lock   T: switch mode   V: virtual cam",
+    "B: record hands   D: debug   H: hide HUD   K/?: help   ESC: quit",
+    "ENTER/ESC while moving/resizing a region: place it",
+)
+
+
 def help_lines(orb_mode):
-    """Yardım panelinin satırları: yalnızca aktif modun el hareketleri ve klavye kısayolları."""
-    if orb_mode:
-        return ("ORB PASS - HAND GESTURES", [
-            "Open palm 0.3s: orb appears in hand",
-            "Swipe fast toward other hand: throw",
-            "Other hand open near orb: catch",
-            "Fist: grip orb (hold it)",
-            "5 fingers wide 0.8s: PORTAL form",
-            "Fist 0.25s in portal: back to orb",
-            "VICTORY 0.35s while holding: CRYSTAL SWARM",
-            "Swarm: move hand to steer, swipe to fling",
-            "FIST 0.35s in swarm: gather back to orb",
-            "FIVE wide 0.35s in swarm: CRYSTAL TORNADO",
-            "VICTORY 0.35s in tornado: fling out",
-            "FIST 0.35s in tornado: gather to orb",
-            "C in swarm/tornado: prism theme",
-            "Pinch both hands 0.35s: PLASMA ARC   FIST 0.35s: arc off",
-            "THREE fingers 0.75s: switch to LIGHTING",
-        ], "KEYS", [
-            "C: orb color   L: grip toggle   X: clear orb + arc",
-            "Q: plasma arc between two hands",
-            "M: audio light   A: style   S: source SYS/MIC",
-            "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
-            "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
-            "T: switch mode   V: virtual cam   B: record hands",
-            "D: debug/skeleton   H: hide HUD   K/?: help   ESC: quit",
-        ])
-    return ("LIGHTING - HAND GESTURES", [
-        "Open palm: spot light follows hand",
-        "INDEX hold 0.6s on region: edit it (power / X buttons)",
-        "Pinch x2 (two hands): draw a region",
-        "Open + INDEX: color wheel   INDEX + thumb: dimmer",
-        "VICTORY 0.35s: next mode   VICTORY x2: sync",
-        "OK 0.7s: delete region   SHAKA: lock",
-        "Light paint (W): INDEX draws, other pose lifts pen",
-        "FIST 2s: lantern   Butterfly (2 hands): particles",
-        "THREE fingers 0.75s: switch to ORB PASS",
-    ], "KEYS", [
-        "Tab/1-9: select region   Z: delete   R: clear all   U: undo",
-        "M: audio light   A: style   S: source SYS/MIC",
-        "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
-        "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
-        "P: particles BUTTERFLY/FIREFLY/EMBERS/SNOW",
-        "Q: plasma arc between two hands",
-        "W: light paint OFF/FADE/HOLD   X: clear   U: undo stroke",
-        "N: next light mode   +/-: brightness   O: lights off",
-        "L: lock   T: switch mode   V: virtual cam",
-        "B: record hands   D: debug   H: hide HUD   K/?: help   ESC: quit",
-    ])
+    """Yardımın ASCII satırları: yalnızca aktif modun el hareketleri ve klavye kısayolları."""
+    title, gestures, keys = (("ORB PASS - HAND GESTURES", _ORB_GESTURES, _ORB_KEYS) if orb_mode else
+                             ("LIGHTING - HAND GESTURES", _LIGHT_GESTURES, _LIGHT_KEYS))
+    return title, ["   ".join(text for _, text in row) for row in gestures], "KEYS", list(keys)
+
+
+def help_entries(orb_mode):
+    """Yardım penceresinin girdileri: hareket satırları (emoji, açıklama), tuş satırları (tuş, açıklama)."""
+    title, _, keys_title, keys = help_lines(orb_mode)
+    key_rows = []
+    for line in keys:
+        row = []
+        for part in line.split("   "):
+            head, text = part.split(": ", 1)
+            key, _, rest = head.partition(" ")  # "MOUSE on region: ...": tuş yalnızca MOUSE
+            row.append((key, f"{rest}: {text}" if rest else text))
+        key_rows.append(tuple(row))
+    return title, _ORB_GESTURES if orb_mode else _LIGHT_GESTURES, keys_title, tuple(key_rows)
 
 
 def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debug_on=False,
@@ -394,7 +489,7 @@ def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debu
         if has_paint:
             effects.append(("X:Clear", None))
     if control.regions:
-        groups.append([("Tab/1-9:Reg", None), ("Z:Del", None), ("R:Clear", None)])
+        groups.append([("Tab/0-9:Reg", None), ("Z:Del", None), ("R:Clear", None)])
     lock = ("L:Locked" if control.locked else "L:Lock", control.locked)
     return groups + [[("T:Orb", None), lock] + system]
 
@@ -460,12 +555,100 @@ def append_shortcut_bar(frame, groups):
     return output
 
 
+@lru_cache(maxsize=256)
+def _help_font(name, size):
+    """Windows yazı tipi; sistemde yoksa None."""
+    try:
+        return ImageFont.truetype(name, size)
+    except OSError:
+        return None
+
+
+def _help_fonts(size):
+    """(normal, kalın, başlık, emoji) yazı tipleri; Pillow veya biri yoksa None."""
+    if ImageFont is None:
+        return None
+    fonts = (_help_font("segoeui.ttf", size), _help_font("segoeuib.ttf", size),
+             _help_font("segoeuib.ttf", size * 1.2), _help_font("seguiemj.ttf", size * 1.3))
+    return None if None in fonts else fonts
+
+
+def _help_layout(entries, size, s, fonts):
+    """s yazı boyunda yerleşim: [(tür, işaret, yazı, x, satır ortası, işaret genişliği)]; sığmazsa None.
+
+    Bir satırın girdileri yan yana dizilir, sığmayan alt satıra geçer.
+    """
+    regular, bold, header, _ = fonts
+    title, gestures, keys_title, keys = entries
+    margin, step = 1.1 * s, 1.75 * s
+    right = size[0] - margin
+    items, y = [], 0.8 * s
+    for kind, heading, rows in (("emoji", title, gestures), ("key", keys_title, keys)):
+        if margin + header.getlength(heading) > right:
+            return None
+        items.append(("title", heading, "", margin, y + 0.8 * s, 0))
+        y += 2.2 * s
+        for row in rows:
+            x = margin
+            for mark, text in row:
+                lead = 1.7 * s if kind == "emoji" else bold.getlength(mark) + 0.9 * s
+                span = lead + 0.5 * s + regular.getlength(text)
+                if x > margin and x + span > right:
+                    x, y = margin, y + step
+                if x + span > right:
+                    return None
+                items.append((kind, mark, text, x, y + step / 2, lead))
+                x += span + 1.5 * s
+            y += step
+        y += 0.4 * s
+    return items if y + 0.3 * s <= size[1] else None
+
+
+def _render_help_text(orb_mode, size):
+    """Yardımı pencerenin piksel boyutunda, sığan en büyük yazıyla çizer; Pillow/yazı tipi yoksa None."""
+    if _help_fonts(12) is None:
+        return None
+    entries = help_entries(orb_mode)
+    image = Image.new("RGB", size, HELP_BACK)
+    items = None
+    for half in range(52, 7, -1):  # 26'dan 4 piksele yarımşar iner
+        s = half / 2
+        fonts = _help_fonts(s)
+        items = _help_layout(entries, size, s, fonts)
+        if items:
+            break
+    if items:  # yoksa pencere yazı sığmayacak kadar küçük
+        regular, bold, header, emoji = fonts
+        draw = ImageDraw.Draw(image)
+        for kind, mark, text, x, middle, lead in items:
+            x, base = round(x), round(middle + 0.36 * s)  # tam piksel: harfler net kalır
+            if kind == "title":
+                draw.text((x, base), mark, HELP_TITLE if mark == entries[0] else HELP_ACCENT, header, "ls")
+                line = round(middle + 0.95 * s)
+                draw.line((x, line, size[0] - 1 - x, line), HELP_LINE)
+                continue
+            if kind == "key":
+                draw.rounded_rectangle((x, round(middle - 0.75 * s), round(x + lead), round(middle + 0.75 * s)),
+                                       0.4 * s, HELP_BADGE)
+                draw.text((x + round(0.45 * s), base), mark, HELP_ACCENT, bold, "ls")
+            else:
+                left, top, right, bottom = emoji.getbbox(mark, anchor="ls")
+                draw.text((round(x + (lead - left - right) / 2), round(middle - (top + bottom) / 2)), mark,
+                          HELP_ACCENT, emoji, "ls", embedded_color=True)
+            draw.text((round(x + lead + 0.5 * s), base), text, HELP_TEXT, regular, "ls")
+    return np.asarray(image)[:, :, ::-1].copy()
+
+
 def render_help_window(orb_mode, size=(520, 560)):
     """Ayrı yardım penceresinin (genişlik, yükseklik) boyutundaki BGR görüntüsü.
 
-    Yazı ve satır aralığı pencereye göre birlikte ölçeklenir; hiçbir satır taşmaz.
+    Yazı ve satır aralığı pencereye göre birlikte ölçeklenir; hiçbir satır taşmaz. Pillow veya Segoe UI
+    yoksa cv2.putText ile emojisiz çizilir.
     """
     width, height = size
+    drawn = _render_help_text(orb_mode, (width, height))
+    if drawn is not None:
+        return drawn
     image = np.full((height, width, 3), PANEL, dtype=np.uint8)
     title, gestures, keys_title, keys = help_lines(orb_mode)
     # (yazı, boy, renk, satır yüksekliği)

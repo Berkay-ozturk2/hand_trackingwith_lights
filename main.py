@@ -1,7 +1,35 @@
-"""Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, P: parçacık teması, Q: iki el arası plazma arkı, W: ışıkla çizim, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, ESC: çıkış."""
+"""Kamera döngüsü. L: kilit, 0: arka planı düzenle, Tab/1-9: bölge seç, oklar: seçili bölgeyi kaydır, Shift+oklar: genişliğini/yüksekliğini değiştir, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, P: parçacık teması, Q: iki el arası plazma arkı, W: ışıkla çizim, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, F1-F5: sahne preseti yükle, Shift+F1-F5: kaydet, ESC: çıkış."""
 
-import argparse
+import sys
+
+import cli
+
+
+def enable_dpi_awareness():
+    """Windows pencereleri %125/%150 ekran ölçeğinde bulanık büyütmesin. İlk pencereden önce çağrılır."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    for attempt in (
+            lambda: ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)),  # monitör başına, v2
+            lambda: ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0,  # Windows 8.1
+            lambda: ctypes.windll.user32.SetProcessDPIAware()):
+        try:
+            if attempt():
+                return
+        except (AttributeError, OSError):
+            pass  # bu Windows sürümünde yok
+
+
+if __name__ == "__main__":
+    # Aşağıdaki modüller config'i okumadan önce: ölçekli sabitler seçilen çözünürlükle hesaplansın.
+    _args = cli.parse_args()
+    cli.apply_environment(_args)
+    if not _args.headless:
+        enable_dpi_awareness()
+
 import gc
+import os
 import signal
 import threading
 import time
@@ -9,6 +37,7 @@ import time
 import cv2
 
 import config
+import presets
 from detector import (AsyncPersonSegmenter, GestureStateMachine, HandTracker,
                       LatestFrameWorker, PersonSegmenter)
 from recorder import LandmarkRecorder
@@ -20,9 +49,10 @@ from effects import (AudioLightMapper, AudioWaveVisualizer, BackAuraSystem,
 from hud import (FONT, ORB_HINT, append_shortcut_bar, audio_hud_text, draw_audio_debug, draw_audio_meter,
                  draw_color_wheel, draw_debug_block, draw_framing, draw_help, draw_hold,
                  draw_hover, draw_hud, draw_notice, draw_orb_speed, draw_pose_label, draw_rec,
-                 draw_region_toolbar, draw_regions, fit_text, help_lines, put_text, px,
+                 draw_region_toolbar, draw_regions, edit_notice, fit_text, help_lines, put_text, px,
                  render_help_window, shortcut_items, text_width)
 from lighting import VirtualLightingEngine
+from presets import decode_preset_key, shift_pressed
 from virtual_cam import VirtualCamera
 
 # Kare döngüsü çok küçük geçici nesne üretir; sık gen0 çöp toplama p95 kare süresini sıçratır.
@@ -31,8 +61,10 @@ gc.set_threshold(30000, 20, 20)
 WINDOW = "Virtual Lighting"
 HELP_WINDOW = "Virtual Lighting - Help"
 ESC = 27
+ENTER = 13
 TAB = 9
-PREVIEW_WIDTH = 1280  # açılıştaki pencere genişliği; büyütülürse tam çözünürlük görünür
+PREVIEW_WIDTH = 1280  # açılıştaki pencere genişliği (%100 ekran ölçeğinde); büyütülürse tam çözünürlük görünür
+HELP_SIZE = (520, 560)  # yardım penceresinin açılış boyutu (%100 ekran ölçeğinde)
 
 
 def open_camera():
@@ -167,6 +199,33 @@ class LowLightMeter:
         return self.factor
 
 
+def screen_info():
+    """(ekran ölçeği, kullanılabilir genişlik, yükseklik): ana ekran, görev çubuğu hariç, piksel."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        area = wintypes.RECT()
+        try:
+            user32 = ctypes.windll.user32
+            if user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0):  # SPI_GETWORKAREA
+                return user32.GetDpiForSystem() / 96, area.right - area.left, area.bottom - area.top
+        except (AttributeError, OSError):
+            pass
+    return 1.0, 1920, 1040
+
+
+def first_size(width, height, limit=None):
+    """Pencerenin açılış boyutu: ekran ölçeğiyle büyür, orantısını koruyarak ekrana sığar.
+
+    limit: en büyük genişlik; görüntü kendi boyutundan fazla büyütülüp bulanıklaşmasın.
+    """
+    scale, screen_w, screen_h = screen_info()
+    factor = min(scale, limit / width) if limit else scale
+    # Başlık çubuğu ve kenarlıklar için pay
+    factor = min(factor, (screen_w - 24 * scale) / width, (screen_h - 48 * scale) / height)
+    return round(width * factor), round(height * factor)
+
+
 def fit_window(shape, width=None):
     """Önizleme penceresini görüntünün en-boy oranına getirir (şerit açılıp kapanınca esnemesin)."""
     width = width or cv2.getWindowImageRect(WINDOW)[2]
@@ -174,12 +233,69 @@ def fit_window(shape, width=None):
         cv2.resizeWindow(WINDOW, width, round(width * shape[0] / shape[1]))
 
 
+_WIN_LEFT, _X11_LEFT = 0x25, 0xFF51  # iki sistemde de sıra: sol, yukarı, sağ, aşağı
+_ARROWS = ((-1, 0), (0, -1), (1, 0), (0, 1))
+
+
+def decode_arrow_key(key_ex, shift_down=False):
+    """cv2.waitKeyEx kodunu (dx, dy, Shift basılı mı) üçlüsüne çevirir; ok tuşu değilse None.
+
+    Windows HighGUI sanal tuş kodunu << 16 verir; X11'de tuş alt 16 bitte, değiştiriciler üsttedir.
+    """
+    if key_ex <= 0xFF:  # ASCII tuşlar ve "tuş yok" (-1)
+        return None
+    low = key_ex & 0xFFFF
+    index = low - _X11_LEFT if low else (key_ex >> 16) - _WIN_LEFT
+    if not 0 <= index < len(_ARROWS):
+        return None
+    return (*_ARROWS[index], bool(shift_down or (low and key_ex & 0x10000)))
+
+
+class RegionMouse:
+    """Önizlemede fareyle bölge seçme, taşıma ve boyutlandırma (cv2.setMouseCallback işlevi).
+
+    OpenCV geri çağrıyı waitKey içinde, ana iş parçacığında ve görüntü koordinatıyla yapar.
+    """
+
+    def __init__(self, machine):
+        self._machine = machine
+        self._active = False
+        self._size = (config.FRAME_WIDTH, config.FRAME_HEIGHT)
+
+    def configure(self, active, frame_size):
+        """Her karede: HUD görünür ve LIGHTING açıkken etkin; frame_size şeritsiz kamera karesidir."""
+        self._active, self._size = active, frame_size
+        if not active:
+            self._machine.end_drag()
+
+    def __call__(self, event, x, y, flags, _param=None):
+        if not self._active:
+            return
+        shift, ctrl = bool(flags & cv2.EVENT_FLAG_SHIFTKEY), bool(flags & cv2.EVENT_FLAG_CTRLKEY)
+        on_frame = 0 <= x < self._size[0] and 0 <= y < self._size[1]  # alt kısayol şeridi sayılmaz
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if on_frame:
+                self._machine.begin_drag(x, y)
+        elif event == cv2.EVENT_MOUSEWHEEL:
+            if on_frame:  # flags'in üst 16 biti işaretli dönüş miktarıdır, bir tık 120
+                axis = None if shift == ctrl else "width" if shift else "height"
+                self._machine.scale_selected(x, y, (flags >> 16) / 120, self._size, axis)
+        elif event == cv2.EVENT_LBUTTONUP:
+            self._machine.drag_to(x, y, self._size, keep_ratio=shift)
+            self._machine.end_drag()
+        elif event == cv2.EVENT_MOUSEMOVE:
+            if flags & cv2.EVENT_FLAG_LBUTTON:
+                self._machine.drag_to(x, y, self._size, keep_ratio=shift)
+            else:
+                self._machine.end_drag()  # düğme pencere dışında bırakılmış
+
+
 class HelpWindow:
     """K/? ile açılan, taşınıp boyutlandırılabilen ayrı yardım penceresi."""
 
     def __init__(self):
         self.is_open = False
-        self._size = (520, 560)  # son boyut; yeniden açılınca korunur
+        self._size = None  # son boyut; yeniden açılınca korunur
         self._drawn = None  # penceredeki görüntünün (mod, genişlik, yükseklik) bilgisi
 
     def _sync(self):
@@ -194,6 +310,7 @@ class HelpWindow:
             cv2.destroyWindow(HELP_WINDOW)
             return
         cv2.namedWindow(HELP_WINDOW, cv2.WINDOW_NORMAL)
+        self._size = self._size or first_size(*HELP_SIZE)
         cv2.resizeWindow(HELP_WINDOW, *self._size)
         self.is_open, self._drawn = True, None
         self.update(orb_mode)
@@ -246,18 +363,23 @@ def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mas
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="El hareketiyle sanal ortam isigi")
-    parser.add_argument("--virtual-cam", action="store_true",
-                        help="acilista sanal kamera yayinini baslat")
-    parser.add_argument("--orb", action="store_true",
-                        help="Isik Paslasma modu acik basla (T tusu ile de acilir)")
-    parser.add_argument("--headless", action="store_true",
-                        help="onizleme penceresi acma (sanal kamera otomatik acilir)")
-    return parser.parse_args(argv)
+    """Komut satırı; verilmeyen kamera ve ses kaynağı config'ten gelir."""
+    args = cli.parse_args(argv)
+    if args.camera is None:
+        args.camera = config.CAMERA_INDEX
+    if args.audio_source is None:
+        args.audio_source = config.AUDIO_SOURCE
+    return args
 
 
 def main(argv=None):
     args = parse_args(argv)
+    size = cli.RESOLUTIONS.get(args.resolution)
+    if size and size != (config.FRAME_WIDTH, config.FRAME_HEIGHT):
+        # Sabitler içe aktarırken hesaplanır; yarım ölçeklenmiş bir uygulama açılmaz.
+        raise SystemExit("--resolution yalnızca 'python main.py' ile çalışır; main() için önce "
+                         "KAMERA_WIDTH ve KAMERA_HEIGHT ayarlanmalı.")
+    config.CAMERA_INDEX, config.AUDIO_SOURCE = args.camera, args.audio_source
     headless = args.headless
     want_vcam = args.virtual_cam or headless or config.VIRTUAL_CAM_ENABLED
 
@@ -287,6 +409,7 @@ def main(argv=None):
     audio_dt_mark = time.perf_counter()
     engine = VirtualLightingEngine()
     machine = GestureStateMachine()
+    mouse = RegionMouse(machine)
     vcam = VirtualCamera()
     detection = LatestFrameWorker(tracker.process)
     hands = []
@@ -307,7 +430,58 @@ def main(argv=None):
     set_orb_mode(orb, tracker, machine, args.orb)
     previous = last_effect = time.perf_counter()
 
+    def set_audio(enabled):
+        nonlocal audio_on, audio_dt_mark
+        if enabled == audio_on:
+            return
+        audio_on = enabled
+        if enabled:
+            audio.start()
+            audio_dt_mark = time.perf_counter()
+        else:
+            audio.stop()
+
+    def set_preferences(particle_theme, audio_enabled, audio_style):
+        """Presetin ControlState dışında kalan tercihleri."""
+        butterflies.set_theme(particle_theme)
+        audio_map.set_style(audio_style)
+        set_audio(audio_enabled)
+
+    def report_preset(slot, result):
+        machine.notify(f"PRESET {slot} {result}")
+        print(f"Preset {slot}: {result}")
+
+    def save_slot(slot, frame_size):
+        scene = presets.capture_scene(machine.state, frame_size, butterflies.theme, audio_on,
+                                      audio_map.style_name)
+        try:
+            presets.save_preset(slot, scene)
+        except OSError as error:
+            print(f"UYARI: preset {slot} yazılamadı: {error}")
+            report_preset(slot, "SAVE FAILED")
+        else:
+            report_preset(slot, "SAVED")
+
+    def load_slot(slot, frame_size):
+        scene = presets.load_preset(slot)
+        if scene is None:
+            report_preset(slot, "INVALID" if os.path.exists(presets.preset_path(slot)) else "EMPTY")
+            return
+        before = (butterflies.theme, audio_on, audio_map.style_name)
+        values = {name: scene[name] for name in ("lights_off", "dimmer", "custom_rgb", "bokeh",
+                                                 "back_aura", "split_rim")}
+        values["mode_index"] = config.MODES.index(presets.mode_named(scene["mode_name"]))
+        # Etiket: basılı tutulan tuşun tekrarları geri alma yığınını doldurmaz.
+        machine.load_scene(values, presets.scene_regions(scene, frame_size), f"preset{slot}",
+                           lambda: set_preferences(*before))
+        set_preferences(scene["particle_theme"], scene["audio_on"], scene["audio_style"])
+        report_preset(slot, "LOADED")
+
     try:
+        if args.preset:
+            load_slot(args.preset, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
+        if args.audio:
+            set_audio(True)  # presette ses kapalı olsa da
         while not stop.is_set():
             frame = reader.read()
             if frame is None:
@@ -391,7 +565,8 @@ def main(argv=None):
 
             if show_hud:
                 draw_regions(output, control.regions, control.selected_region_idx,
-                             control.editing_region_id)
+                             control.editing_region_id, control.moving_region_id,
+                             not control.orb_mode, control.resizing_region_id)
                 if not control.orb_mode and not control.lantern and not control.locked:
                     draw_region_toolbar(output, control)
             if control.hover_point:
@@ -428,8 +603,9 @@ def main(argv=None):
                          audio_hud_text(audio, audio_map) if audio_on else "")
                 if audio_on:
                     audio_wave.draw(output)  # H ile HUD gizlenince dalga da gizlenir
-                if machine.notice:
-                    draw_notice(output, machine.notice)
+                notice = edit_notice(control) or machine.notice
+                if notice:
+                    draw_notice(output, notice)
             if recorder.active:
                 draw_rec(output, config.RECORD_SECONDS - recorder.elapsed)
             help_window.update(orb.enabled)
@@ -442,13 +618,25 @@ def main(argv=None):
             if window_shape != preview.shape:
                 if window_shape is None:
                     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-                    fit_window(preview.shape, PREVIEW_WIDTH)
+                    cv2.setMouseCallback(WINDOW, mouse)
+                    height, width = preview.shape[:2]
+                    fit_window(preview.shape, first_size(
+                        PREVIEW_WIDTH, PREVIEW_WIDTH * height / width, max(width, PREVIEW_WIDTH))[0])
                 else:
                     fit_window(preview.shape)
                 window_shape = preview.shape
             cv2.imshow(WINDOW, preview)
 
-            key = cv2.waitKey(1) & 0xFF
+            mouse.configure(show_hud and not orb.enabled, (output.shape[1], output.shape[0]))
+            key_ex = cv2.waitKeyEx(1)
+            shift = shift_pressed()
+            preset_key, arrow = decode_preset_key(key_ex, shift), decode_arrow_key(key_ex, shift)
+            key = 0xFF if preset_key or arrow else key_ex & 0xFF
+            if preset_key:
+                slot, saving = preset_key
+                (save_slot if saving else load_slot)(slot, (output.shape[1], output.shape[0]))
+            if key in (ESC, ENTER) and machine.finish_move():
+                key = 0xFF  # taşıma/boyutlandırma onaylandı; ESC uygulamayı kapatmasın
             if key == ESC:
                 break
             if key in (ord("d"), ord("D")):
@@ -467,12 +655,7 @@ def main(argv=None):
                 machine.state.split_rim = not machine.state.split_rim
                 print(f"Cift renkli kenar isigi: {'ACIK' if machine.state.split_rim else 'KAPALI'}")
             if key in (ord("m"), ord("M")):
-                audio_on = not audio_on
-                if audio_on:
-                    audio.start()
-                    audio_dt_mark = time.perf_counter()
-                else:
-                    audio.stop()
+                set_audio(not audio_on)
                 print(f"Ses tepkili isik: {'ACIK' if audio_on else 'KAPALI'}")
             if key in (ord("s"), ord("S")) and audio_on:
                 print(f"Ses kaynagi: {audio.toggle_source()}")
@@ -489,15 +672,18 @@ def main(argv=None):
                 set_orb_mode(orb, tracker, machine, not orb.enabled)
                 print(f"Mod: {'ORB PASS' if orb.enabled else 'LIGHTING'}")
             elif orb.enabled:
-                # ORB_PASS: yalnızca top tuşları; aydınlatma tuşları (L kilit, Z, R, TAB, 1-9) yok sayılır.
+                # ORB_PASS: yalnızca top tuşları; aydınlatma tuşları (L kilit, Z, R, TAB, 0-9) yok sayılır.
                 if key in (ord("c"), ord("C")):
                     orb.cycle_color()
                 elif key in (ord("x"), ord("X")):
                     orb.clear()
                     plasma.close()
+                    paint.clear()  # LIGHTING'de çizilip ekranda kalan izler
                 elif key in (ord("l"), ord("L")):
                     orb.toggle_grip()
             else:
+                if arrow:
+                    machine.nudge_selected(*arrow, (output.shape[1], output.shape[0]))
                 if key in (ord("n"), ord("N")):
                     machine.cycle_mode()
                 if key in (ord("+"), ord("=")):
@@ -516,6 +702,8 @@ def main(argv=None):
                     machine.toggle_lock()
                 if key == TAB:
                     machine.cycle_region()
+                if key == ord("0"):
+                    machine.select_background()
                 if ord("1") <= key <= ord("9"):
                     machine.select_region(key - ord("0"))
                 if key in (ord("z"), ord("Z")):

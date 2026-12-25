@@ -323,11 +323,14 @@ class ControlState:
     spot_center: tuple = None  # el görünmüyorsa None
     spot_radius: float = None  # None: config.SPOT_RADIUS
     regions: list = field(default_factory=list)  # [RegionState]; boş: tüm kare
-    selected_region_idx: int = None  # düzenlenen bölgenin listedeki sırası
+    selected_region_idx: int = None  # düzenlenen bölgenin listedeki sırası; None: hedef arka plan (BG)
     hover_point: tuple = None  # seçim halkasının yeri
     hover_progress: float = 0.0  # 0..1
     hover_exit: bool = False  # halka boşlukta doluyor: dolunca düzenleme odağından çıkılır
     editing_region_id: int = None  # Düzenleme Odağındaki bölgenin id'si; None: odak yok
+    moving_region_id: int = None  # MOVE düğmesiyle taşınan bölge (boyutu kilitli)
+    resizing_region_id: int = None  # RESIZE düğmesiyle boyutlandırılan bölge (merkezi kilitli)
+    dragging_region_id: int = None  # önizlemede fareyle sürüklenen bölge
     toolbar_rects: tuple = ()  # odaktaki bölgenin çubuk düğmeleri (x1, y1, x2, y2)
     toolbar_hover: int = None  # parmağın üstündeki düğme
     toolbar_progress: float = 0.0  # 0..1
@@ -384,8 +387,18 @@ class ControlState:
 
     @property
     def painting(self):
-        """İşaret parmağı şu an kalem mi (yalnızca LIGHTING)."""
-        return self.paint_mode != "OFF" and not self.orb_mode
+        """İşaret parmağı şu an kalem mi (yalnızca LIGHTING; bölge taşınırken/boyutlanırken bekler)."""
+        return self.paint_mode != "OFF" and not self.orb_mode and self.held_region_id is None
+
+    @property
+    def held_region_id(self):
+        """MOVE ya da RESIZE modundaki bölgenin id'si (ikisi aynı anda açık olmaz); yoksa None."""
+        return self.resizing_region_id if self.moving_region_id is None else self.moving_region_id
+
+    @property
+    def transforming_id(self):
+        """Şu an elle ya da fareyle taşınan veya boyutlandırılan bölgenin id'si; yoksa None."""
+        return self.dragging_region_id if self.held_region_id is None else self.held_region_id
 
     @property
     def editing(self):
@@ -396,9 +409,15 @@ class ControlState:
 
     @property
     def selected(self):
-        """Düzenlenen RegionState; bölge yoksa None."""
+        """Düzenlenen RegionState; hedef arka plansa (BG) None."""
         idx = self.selected_region_idx
         return None if idx is None else self.regions[idx]
+
+    @property
+    def selected_region_id(self):
+        """Düzenlenen bölgenin numarası; hedef arka plansa (BG) None."""
+        region = self.selected
+        return None if region is None else region.id
 
 
 class GestureStateMachine:
@@ -452,6 +471,16 @@ class GestureStateMachine:
         self._notice_until = float("-inf")
         self._victory_since = None
         self._shaka_two_since = None
+        self._edit_saved = False  # süren taşıma/boyutlandırma undo yığınına yazıldı mı
+        self._drag = None  # fare: (tutamak yönü, tutma noktası, başlangıç bbox'ı, merkez kilitli mi)
+        self._wheel_box = None  # fare tekerleği: (bölge id'si, bbox, kesirli (genişlik, yükseklik))
+        self._move_grab = None  # el: (tutuş kimliği, başlangıç değeri, başlangıç bbox'ı)
+        self._move_value = None
+        self._move_still = None  # (değer, elin sabit durmaya başladığı an)
+        self._move_armed = False  # el en az bir kez hareket etti
+        self._move_fist = self._move_lost = None
+        self._move_raw = Gesture.NONE
+        self._move_release = None  # onaylayan poz; bırakılana kadar yok sayılır
 
     @property
     def notice(self):
@@ -463,8 +492,11 @@ class GestureStateMachine:
         self._notice = text
         self._notice_until = self._clock() + config.NOTICE_SECONDS
 
-    def _push_undo(self, tag=None):
-        """Değişiklikten ÖNCE çağrılır. Aynı etiketli sürekli ayar (dimmer, tekerlek) tek adım sayılır."""
+    def _push_undo(self, tag=None, extra=None, on_undo=None):
+        """Değişiklikten ÖNCE çağrılır. Aynı etiketli sürekli ayar (dimmer, tekerlek) tek adım sayılır.
+
+        extra: geri alınınca eski değerine dönecek ek ControlState alanları. on_undo: o sırada çağrılır.
+        """
         now = self._clock()
         if tag is not None and tag == self._undo_tag and now - self._undo_touch < config.UNDO_COALESCE_SECONDS:
             self._undo_touch = now
@@ -477,6 +509,8 @@ class GestureStateMachine:
             "mode_index": state.mode_index,
             "custom_rgb": state.custom_rgb,
             "dimmer": state.dimmer,
+            "extra": {name: getattr(state, name) for name in extra or ()},
+            "on_undo": on_undo,
         })
         del self._undo[:-config.UNDO_LIMIT]
         self._undo_tag, self._undo_touch = tag, now
@@ -484,7 +518,13 @@ class GestureStateMachine:
     def undo(self):
         """Son değişikliği geri alır (bölgeler, seçim, mod, renk, parlaklık). True: bir şey geri alındı."""
         state = self.state
+        unused = state.held_region_id is not None and not self._edit_saved
+        self.finish_move()
+        self.end_drag()
         self._notice_until = self._clock() + config.NOTICE_SECONDS
+        if unused:  # düğmeye basıldı ama bölge değişmedi: yalnızca moddan çıkılır
+            self._notice = "EDIT CANCELLED"
+            return True
         if not self._undo:
             self._notice = "NOTHING TO UNDO"
             return False
@@ -495,6 +535,10 @@ class GestureStateMachine:
         state.mode_index = snap["mode_index"]
         state.custom_rgb = snap["custom_rgb"]
         state.dimmer = snap["dimmer"]
+        for name, value in snap["extra"].items():
+            setattr(state, name, value)
+        if snap["on_undo"]:
+            snap["on_undo"]()
         state.wheel_pick = None
         self._pickup = None
         self._undo_tag = None
@@ -504,12 +548,37 @@ class GestureStateMachine:
         self._notice = "UNDO"
         return True
 
+    def load_scene(self, values, regions, tag=None, on_undo=None):
+        """Sahnenin tamamını tek undo adımıyla değiştirir (preset yükleme); kilitliyken de çalışır.
+
+        values: ControlState alanları. on_undo: bu adım geri alınınca çağrılır (durum dışındaki tercihler).
+        """
+        self.finish_move()
+        self.end_drag()
+        self._push_undo(tag, values, on_undo)
+        state = self.state
+        for name, value in values.items():
+            setattr(state, name, value)
+        state.regions = regions
+        state.selected_region_idx = len(regions) - 1 if regions else None
+        state.editing_region_id = None
+        state.wheel_pick = None
+        self._pickup = None
+        self._reset_dimmer_lock()  # o an kadrajdaki parmak yüklenen parlaklığı ezmesin
+        self._stop_framing()
+        self._stop_wheel()
+        self._stop_hover()
+        self._stop_toolbar()
+
     def set_orb_mode(self, enabled):
         """LIGHTING <-> ORB_PASS. ORB_PASS'te tüm aydınlatma hareketleri yok sayılır.
 
         Sahne ışıkları ve bölgeler olduğu gibi kalır; yalnızca eller gerektiren geçici
         etkileşimler (spot, çerçeve, tekerlek, seçim, tutma, kelebek) durdurulur.
         """
+        self.finish_move()
+        self.end_drag()
+        self._move_release = None
         state = self.state
         state.orb_mode = enabled
         if not enabled:
@@ -670,6 +739,7 @@ class GestureStateMachine:
         self._set_locked(not self.state.locked)
 
     def _set_locked(self, locked):
+        self.finish_move()
         self.state.locked = locked
         # Geçiş anında tutulan hareket bırakılmadan tetiklenmesin.
         self._fired = True
@@ -683,6 +753,7 @@ class GestureStateMachine:
 
     def clear_rois(self):
         """Tüm bölgeleri siler, tam ekran moduna döner (U ile geri alınabilir)."""
+        self.finish_move()
         if self.state.regions:
             self._push_undo()
         self.state.regions = []
@@ -691,12 +762,14 @@ class GestureStateMachine:
         self._stop_framing()
 
     def delete_region(self):
-        """Seçili bölgeyi (seçili yoksa sonuncuyu) siler; kalanlardan sonuncusu seçilir."""
+        """Seçili bölgeyi siler; kalanlardan sonuncusu seçilir. Hedef arka plansa hiçbir bölge silinmez."""
+        self.finish_move()
         state = self.state
-        if state.regions:
+        idx = state.selected_region_idx
+        if state.regions and idx is None:
+            self.notify("SELECT A REGION FIRST")
+        elif state.regions:
             self._push_undo()
-            idx = state.selected_region_idx
-            idx = len(state.regions) - 1 if idx is None else idx
             state.regions = state.regions[:idx] + state.regions[idx + 1:]
             state.editing_region_id = None
             self._select(len(state.regions) - 1 if state.regions else None)
@@ -708,19 +781,24 @@ class GestureStateMachine:
             if region.id == number:
                 self._select(idx)
 
+    def select_background(self):
+        """Hedefi arka plan (BG) yapar: mod, renk ve parlaklık yalnızca sahnenin kendi ışığını değiştirir."""
+        self._select(None)
+
     def cycle_region(self):
-        """Sıradaki bölgeye geçer."""
-        state = self.state
-        if state.regions:
-            idx = state.selected_region_idx
-            self._select(0 if idx is None else (idx + 1) % len(state.regions))
+        """Sıradaki hedefe geçer: BG -> ilk bölge -> ... -> son bölge -> BG."""
+        idx = self.state.selected_region_idx
+        following = 0 if idx is None else idx + 1
+        self._select(following if following < len(self.state.regions) else None)
 
     def _select(self, idx):
         if idx != self.state.selected_region_idx:
+            self.finish_move()
             self.state.selected_region_idx = idx
             self.state.editing_region_id = None  # seçim başka yoldan değişti: odak biter
             self.state.wheel_pick = None  # tekerlek işareti önceki bölgenindi
             self._pickup = None
+            self._undo_tag = None  # iki hedefin art arda ayarı tek geri alma adımında birleşmesin
 
     def _add_region(self, bbox):
         """Etkin ışık ayarlarını miras alan bölge ekler ve seçer."""
@@ -911,11 +989,20 @@ class GestureStateMachine:
         """El listesini işler. frame_size: (genişlik, yükseklik)."""
         now = self._clock()
         state = self.state
-        self._update_mode_switch(hands, now)
+        if state.held_region_id is not None:
+            if hands:
+                self._last_hand = now
+            self._update_move(hands, now, frame_size)
+            return state
+        if self._move_release is not None and (
+                not hands or combine(hands) not in (self._move_release, Gesture.NONE)):
+            self._move_release = None
+        if self._move_release is None:
+            self._update_mode_switch(hands, now)
         if state.orb_mode:
             self._last_hand = now  # ORB_PASS'te otomatik kilit de çalışmaz
             return state  # kesin mod ayrımı: hiçbir aydınlatma hareketi işlenmez
-        if not state.locked and self._update_lantern(hands, now):
+        if not state.locked and self._move_release is None and self._update_lantern(hands, now):
             # El Feneri sürerken bölge, renk, dimmer ve zafer hareketleri bekler.
             self._last_hand = now
             self._fired = True
@@ -927,6 +1014,8 @@ class GestureStateMachine:
             self._last_pair = now
         elif now - self._last_pair < config.TWO_HAND_RELEASE_COOLDOWN and raw is not Gesture.SHAKA:
             raw = Gesture.NONE  # eller inerken ışık yanlışlıkla değişmesin
+        if self._move_release is not None:
+            raw = Gesture.NONE  # taşımayı onaylayan poz henüz bırakılmadı
         if state.painting and raw in (Gesture.DIMMER, Gesture.COLOR_WHEEL):
             raw = Gesture.NONE  # işaret parmağı kalemdir: parlaklık ve renk tekeri çalışmaz
         if raw is Gesture.PINCH_PAIR or len(hands) >= 2 and any(h.is_pinching for h in hands):
@@ -1041,13 +1130,335 @@ class GestureStateMachine:
         self._select(self.state.regions.index(region))
         self.state.editing_region_id = region.id
 
-    def _region_at(self, x, y):
-        """İşaret ucunu (sınır toleransıyla) kapsayan bölgelerden alanı en küçük olan."""
-        margin = config.REGION_SELECT_MARGIN
+    # ---- Bölge taşıma ve boyutlandırma (MOVE ve RESIZE düğmeleriyle elle, önizlemede fareyle) ----
+
+    def _region_by_id(self, region_id):
+        return next((r for r in self.state.regions if r.id == region_id), None)
+
+    def _reshape(self, region, bbox):
+        """Yeni bbox'ı uygular; bir taşıma işleminin ilk gerçek değişikliği tek undo adımı açar."""
+        bbox = tuple(int(round(v)) for v in bbox)
+        if bbox == region.bbox:
+            return
+        if not self._edit_saved:
+            self._push_undo()
+            self._edit_saved = True
+        region.bbox = bbox
+
+    @staticmethod
+    def _shift_inside(bbox, frame_size):
+        """bbox'ı boyutunu koruyarak kare içine kaydırır."""
+        x1, y1, x2, y2 = bbox
+        dx = max(-x1, 0) + min(frame_size[0] - 1 - x2, 0)
+        dy = max(-y1, 0) + min(frame_size[1] - 1 - y2, 0)
+        return x1 + dx, y1 + dy, x2 + dx, y2 + dy
+
+    def _start_move(self, region, resize=False):
+        """MOVE (resize: RESIZE) düğmesi: bölge ele bağlanır; bitene kadar diğer el hareketleri bekler."""
+        self.end_drag()
+        self.state.moving_region_id = None if resize else region.id
+        self.state.resizing_region_id = region.id if resize else None
+        self._edit_saved = False
+        self._move_grab = self._move_still = None
+        self._move_armed = False
+        self._move_fist = self._move_lost = None
+        self._move_raw = Gesture.NONE
+        self._stop_spot()
+        self._stop_framing()
+        self._stop_wheel()
+        self._stop_hover()
+        self._stop_toolbar()
+        self._stop_hold()
+        self._stop_butterfly()
+        self._stop_three()
+        self._stop_lantern(disperse=False)
+        self._reset_dimmer_lock()
+        self._reset_debounce()
+        self.state.gesture = Gesture.NONE
+
+    def finish_move(self):
+        """MOVE ya da RESIZE modunu bölgenin şu anki hâliyle bitirir; ikisi de açık değilse False."""
+        state = self.state
+        if state.held_region_id is None:
+            return False
+        notice = "REGION PLACED" if state.resizing_region_id is None else "REGION RESIZED"
+        state.moving_region_id = state.resizing_region_id = None
+        self.end_drag()
+        self._stop_hold()
+        self._stop_toolbar()
+        self._reset_dimmer_lock()
+        self._reset_debounce()
+        state.gesture = Gesture.NONE
+        self._fired = True
+        # Onay anındaki poz bırakılmadan yeni bir şey (ör. yeniden MOVE, yeni bölge) başlatmasın.
+        self._move_release = None if self._move_raw is Gesture.NONE else self._move_raw
+        self.notify(notice)
+        return True
+
+    def _update_move(self, hands, now, frame_size):
+        """MOVE: bir el bölgeyi taşır, boyut değişmez. RESIZE: iki elin yatay açıklığı genişliği, dikey
+        açıklığı yüksekliği değiştirir, merkez oynamaz. Sabit el ya da yumruk onaylar.
+        """
+        state = self.state
+        resizing = state.resizing_region_id is not None
+        region = self._region_by_id(state.held_region_id)
+        if region is None:
+            self.finish_move()
+            return
+        self._move_raw = combine(hands)
+        self._stop_hold()
+        if state.dragging_region_id is not None:  # fare sürüklüyor: el, bırakılınca yeniden tutar
+            self._move_grab = self._move_fist = self._move_lost = None
+            return
+        if not hands:
+            self._move_grab = self._move_fist = None  # dönen el bölgeyi sıçratmadan yeniden tutar
+            self._move_lost = now if self._move_lost is None else self._move_lost
+            if now - self._move_lost >= config.REGION_MOVE_LOST_SECONDS:
+                self.finish_move()
+            return
+        self._move_lost = None
+        if any(hand.pose is Gesture.FIST for hand in hands):
+            self._move_fist = now if self._move_fist is None else self._move_fist
+            if now - self._move_fist >= config.REGION_MOVE_FIST_SECONDS:
+                self.finish_move()
+            return  # el kapanırken bölge kaymasın
+        self._move_fist = None
+
+        if resizing:
+            hands = hands[:2]
+            if len(hands) < 2:
+                self._move_grab = None  # ikinci el dönünce kutu şu anki hâlinden devam eder
+                return
+            pinching = all(hand.is_pinching for hand in hands)
+            a, b = (hand.pinch_point if pinching else hand.center for hand in hands)
+            value = np.array([abs(a[0] - b[0]), abs(a[1] - b[1])], dtype=float)
+            key = (pinching, *sorted(str(hand.hand_id) for hand in hands))
+        else:  # ikinci el girse de bölgeyi tutan el izlenir
+            held = self._move_grab[0] if self._move_grab else None
+            hands = [next((hand for hand in hands if (hand.hand_id,) == held), hands[0])]
+            value = np.array(hands[0].center)
+            key = (hands[0].hand_id,)
+        if self._move_grab is None or self._move_grab[0] != key:
+            # Tutan el ya da poz değişti: bölge olduğu yerden yeniden tutulur.
+            self._move_grab = (key, value, region.bbox)
+            self._move_value = value
+            self._move_still = (value, now)
+        _, start, bbox = self._move_grab
+        # Yavaş harekette titremeyi süzer, hızlı harekette eli gecikmeden izler.
+        gap = value - self._move_value
+        speed = min(float(np.abs(gap).max()) / (config.REGION_MOVE_FAST_STEP * frame_size[0]), 1.0)
+        follow = config.EMA_POINTER + (config.REGION_MOVE_FAST_EMA - config.EMA_POINTER) * speed
+        self._move_value = value = self._move_value + follow * gap
+        if resizing:
+            # Fark eklenir, oran alınmaz: eller aynı hizada başlasa da (dikey açıklık 0) kutu ezilmez.
+            wider, taller = (value - start) * config.REGION_MOVE_GAIN
+            self._reshape(region, self._resized(
+                bbox, bbox[2] - bbox[0] + wider, bbox[3] - bbox[1] + taller, frame_size))
+        else:
+            dx, dy = value - start
+            self._reshape(region, self._shift_inside(
+                (bbox[0] + dx, bbox[1] + dy, bbox[2] + dx, bbox[3] + dy), frame_size))
+
+        anchor, since = self._move_still
+        if np.abs(value - anchor).max() > config.REGION_MOVE_STILL_TOLERANCE * frame_size[0]:
+            self._move_still, self._move_armed = (value, now), True
+            return
+        held = (now - since) / config.REGION_MOVE_STILL_SECONDS
+        if not self._move_armed or held < 0.25:
+            return  # düğmeden yeni gelen el, hareket etmeden onaylamış sayılmaz
+        if held >= 1.0:
+            self.finish_move()
+            return
+        state.hold_point = tuple(float(v) for v in np.mean([hand.center for hand in hands], axis=0))
+        state.hold_progress, state.hold_label = held, "SET SIZE" if resizing else "PLACE"
+
+    @staticmethod
+    def _size_limits(bbox, frame_size):
+        """Merkezi oynatmadan verilebilecek en küçük ve en büyük (genişlik, yükseklik)."""
+        limits = []
+        for start, end, side in zip(bbox[:2], bbox[2:], frame_size):
+            low = min(config.ROI_MIN_SIZE_RATIO * side, end - start)  # yuvarlamayla azıcık küçük kalan büyümesin
+            limits.append((low, min(start + end, 2 * (side - 1) - start - end)))  # yakın kenara kadar
+        return zip(*limits)
+
+    def _scaled_size(self, bbox, size, scale, frame_size):
+        """size'ı (bbox'ın kesirli boyutu) oranını koruyarak ölçekler; bir kenar sınıra gelince durur."""
+        low, high = self._size_limits(bbox, frame_size)
+        scale = max(scale, *(limit / max(side, 1) for limit, side in zip(low, size)))
+        scale = min(scale, *(limit / max(side, 1) for limit, side in zip(high, size)))
+        return size[0] * scale, size[1] * scale
+
+    def _resized(self, bbox, width, height, frame_size):
+        """bbox'a merkezinden yeni genişlik ve yükseklik verir; iki eksen ayrı kırpılır.
+
+        Merkez piksel piksel aynı kalır: kare kenarına dayanan kutu yana itilmez, büyümesi durur.
+        """
+        low, high = self._size_limits(bbox, frame_size)
+        starts, ends = [], []
+        for start, end, wanted, least, most in zip(bbox[:2], bbox[2:], (width, height), low, high):
+            total = start + end  # merkezin iki katı
+            starts.append(int(round((total - min(max(wanted, least), most)) / 2)))
+            ends.append(total - starts[-1])
+        return (*starts, *ends)
+
+    def begin_drag(self, x, y):
+        """Fare basıldı: tutamak boyutlandırmayı, bölge içi taşımayı başlatır; boşluk hedefi arka plan yapar.
+
+        MOVE modundaki kutu nereden tutulursa tutulsun yalnızca taşınır, RESIZE modundaki yalnızca merkezinden
+        boyutlanır; kutunun dışına basmak modu bitirir. Bir bölge tutulduysa True döner.
+        """
+        self.end_drag()
+        state = self.state
+        margin = config.REGION_HANDLE_MARGIN
+        held = self._region_by_id(state.held_region_id)
+        if held is not None:
+            x1, y1, x2, y2 = held.bbox
+            if x1 - margin <= x <= x2 + margin and y1 - margin <= y <= y2 + margin:
+                resizing = state.resizing_region_id is not None
+                grips = regionbar.handles(held.bbox).items() if resizing else ()
+                grip = next((grip for grip, (hx, hy) in grips if max(abs(x - hx), abs(y - hy)) <= margin), (0, 0))
+                state.dragging_region_id = held.id
+                self._drag = (grip, (x, y), held.bbox, resizing)
+                return True  # _edit_saved sıfırlanmaz: mod boyunca her şey tek undo adımıdır
+        self.finish_move()
+        # Üst üste tutamaklarda önce seçili bölge, sonra en son çizilen. Kenar tutamağı yalnızca seçilide görünür.
+        for region in sorted(reversed(state.regions), key=lambda r: r is not state.selected):
+            for grip, (hx, hy) in regionbar.handles(region.bbox).items():
+                if max(abs(x - hx), abs(y - hy)) <= margin and (all(grip) or region is state.selected):
+                    return self._grab(region, grip, (x, y))
+        if regionbar.hit(state.toolbar_rects, x, y) is not None:
+            return False  # çubuk kutunun dışındadır: düğmeye tıklamak seçimi bozmasın
+        region = self._region_at(x, y, margin=0)
+        if region is None:
+            self.select_background()
+            return False
+        return self._grab(region, (0, 0), (x, y))
+
+    def _grab(self, region, grip, origin):
+        self._select(self.state.regions.index(region))
+        self.state.dragging_region_id = region.id
+        self._drag = (grip, origin, region.bbox, False)
+        self._edit_saved = False
+        return True
+
+    def drag_to(self, x, y, frame_size=(config.FRAME_WIDTH, config.FRAME_HEIGHT), keep_ratio=False):
+        """Fare sürükleniyor: bölge kare içinde ve en küçük boyutun üstünde kalır.
+
+        Köşe eni ve boyu serbest, kenar yalnızca kendi eksenini değiştirir; karşı taraf yerinde kalır. RESIZE
+        modunda ise merkez yerinde kalır. keep_ratio: iki eksen birlikte değişirken oran korunur.
+        """
+        if self.state.dragging_region_id is None:
+            return
+        region = self._region_by_id(self.state.dragging_region_id)
+        if region is None:
+            self.end_drag()
+            return
+        (across, down), (ox, oy), bbox, centered = self._drag
+        x1, y1, x2, y2 = bbox
+        if centered:  # imleç merkezden uzaklaştıkça büyür; kenar tutamağı yalnızca kendi eksenini değiştirir
+            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+            wider = 2 * (abs(x - cx) - abs(ox - cx)) if across or not down else 0
+            taller = 2 * (abs(y - cy) - abs(oy - cy)) if down or not across else 0
+            size = x2 - x1, y2 - y1
+            if keep_ratio and bool(across) == bool(down):
+                scale = 1 + (wider * size[0] + taller * size[1]) / max(size[0] ** 2 + size[1] ** 2, 1)
+                size = self._scaled_size(bbox, size, scale, frame_size)
+            else:
+                size = size[0] + wider, size[1] + taller
+            self._reshape(region, self._resized(bbox, *size, frame_size))
+            return
+        dx, dy = x - ox, y - oy
+        if not across and not down:
+            self._reshape(region, self._shift_inside((x1 + dx, y1 + dy, x2 + dx, y2 + dy), frame_size))
+            return
+        width, height = frame_size
+        min_w, min_h = config.ROI_MIN_SIZE_RATIO * width, config.ROI_MIN_SIZE_RATIO * height
+        if keep_ratio and across and down:
+            old_w, old_h = max(x2 - x1, 1), max(y2 - y1, 1)
+            # İmlecin köşegen üzerindeki izdüşümü: iki eksenin hareketi de sıçramadan sayılır.
+            scale = 1 + (across * dx * old_w + down * dy * old_h) / (old_w ** 2 + old_h ** 2)
+            room_w = width - 1 - x1 if across > 0 else x2
+            room_h = height - 1 - y1 if down > 0 else y2
+            scale = min(max(scale, min_w / old_w, min_h / old_h), room_w / old_w, room_h / old_h)
+            dx, dy = across * (scale - 1) * old_w, down * (scale - 1) * old_h
+        # Tutulan kenar(lar) kayar, karşı taraf yerinde kalır.
+        if across > 0:
+            x2 = min(max(x2 + dx, x1 + min_w), width - 1)
+        elif across < 0:
+            x1 = max(min(x1 + dx, x2 - min_w), 0)
+        if down > 0:
+            y2 = min(max(y2 + dy, y1 + min_h), height - 1)
+        elif down < 0:
+            y1 = max(min(y1 + dy, y2 - min_h), 0)
+        self._reshape(region, (x1, y1, x2, y2))
+
+    def end_drag(self):
+        """Fare bırakıldı."""
+        self.state.dragging_region_id = None
+
+    def scale_selected(self, x, y, notches, frame_size=(config.FRAME_WIDTH, config.FRAME_HEIGHT), axis=None):
+        """Fare tekerleği: imleç seçili bölgenin üzerindeyse onu merkezinden büyütür (+) ya da küçültür (-).
+
+        notches: tekerlek tıkı; dokunmatik yüzeyde kesirli olabilir. axis: "width" ya da "height" yalnızca o
+        ekseni, None ikisini orantılı değiştirir. Aynı eksende art arda tıklar tek undo adımıdır.
+        """
+        region = self.state.selected
+        if region is None or self.state.transforming_id is not None or not self._contains(region, x, y):
+            return
+        x1, y1, x2, y2 = region.bbox
+        size = x2 - x1, y2 - y1
+        if self._wheel_box is not None and self._wheel_box[:2] == (region.id, region.bbox):
+            size = self._wheel_box[2]  # yuvarlama birikip oranı bozmasın, küçük adımlar kaybolmasın
+        scale = config.REGION_WHEEL_STEP ** notches
+        if axis is None:
+            size = self._scaled_size(region.bbox, size, scale, frame_size)
+        else:
+            index = 0 if axis == "width" else 1
+            low, high = (limit[index] for limit in self._size_limits(region.bbox, frame_size))
+            side = min(max(size[index] * scale, low), high)
+            size = (side, size[1]) if index == 0 else (size[0], side)
+        bbox = self._resized(region.bbox, *size, frame_size)
+        if bbox != region.bbox:
+            self._push_undo(f"scale {axis}")
+            region.bbox = bbox
+        self._wheel_box = (region.id, bbox, size)
+
+    def nudge_selected(self, dx, dy, resize=False, frame_size=(config.FRAME_WIDTH, config.FRAME_HEIGHT)):
+        """Ok tuşu: seçili bölgeyi (dx, dy) yönünde bir adım kaydırır.
+
+        resize: sağ/sol genişliği, yukarı/aşağı yüksekliği merkezden artırır/azaltır. Kilitliyken de çalışır;
+        aynı işlemde art arda basışlar (basılı tutma) tek undo adımıdır.
+        """
+        region = self.state.selected
+        if region is None or self.state.transforming_id is not None:
+            return
+        x1, y1, x2, y2 = region.bbox
+        step = config.REGION_KEY_STEP
+        if resize:  # ekranda yukarı negatiftir, yukarı ok ise büyütür
+            bbox = self._resized(region.bbox, x2 - x1 + dx * step, y2 - y1 - dy * step, frame_size)
+        else:
+            bbox = self._shift_inside((x1 + dx * step, y1 + dy * step, x2 + dx * step, y2 + dy * step), frame_size)
+        bbox = tuple(int(round(v)) for v in bbox)
+        if bbox != region.bbox:
+            self._push_undo("stretch" if resize else "nudge")
+            region.bbox = bbox
+
+    @staticmethod
+    def _contains(region, x, y, margin=0):
+        """Nokta bölgenin (şekline göre, margin piksel paylı) içinde mi?"""
+        x1, y1, x2, y2 = region.bbox
+        if region.shape == "ellipse":
+            across = (x - (x1 + x2) / 2) / ((x2 - x1) / 2 + margin)
+            down = (y - (y1 + y2) / 2) / ((y2 - y1) / 2 + margin)
+            return across * across + down * down <= 1.0
+        return x1 - margin <= x <= x2 + margin and y1 - margin <= y <= y2 + margin
+
+    def _region_at(self, x, y, margin=config.REGION_SELECT_MARGIN):
+        """Noktayı (sınır toleransıyla) kapsayan bölgelerden alanı en küçük olan."""
         best = None
         for region in self.state.regions:
-            x1, y1, x2, y2 = region.bbox
-            if x1 - margin <= x <= x2 + margin and y1 - margin <= y <= y2 + margin:
+            if self._contains(region, x, y, margin):
+                x1, y1, x2, y2 = region.bbox
                 area = (x2 - x1) * (y2 - y1)
                 if best is None or area <= best[0]:  # eşit alanda üstteki (sonraki) kazanır
                     best = (area, region)
@@ -1089,8 +1500,8 @@ class GestureStateMachine:
         if button != self._tb_button:
             self._tb_button, self._tb_since, self._tb_done = button, now, False
         kind, value, _ = regionbar.buttons()[button]
-        dwell = (config.REGION_TOGGLE_DWELL_SECONDS if kind == "toggle"
-                 else config.REGION_CLOSE_DWELL_SECONDS)
+        dwell = (config.REGION_CLOSE_DWELL_SECONDS if kind == "close"
+                 else config.REGION_TOGGLE_DWELL_SECONDS)
         if self._tb_done:  # tek seferlik; parmak düğmeden çıkana kadar tekrarlama yok
             state.toolbar_hover, state.toolbar_progress = button, 0.0
             return True
@@ -1114,11 +1525,21 @@ class GestureStateMachine:
         self.state.toolbar_progress = 0.0
 
     def _apply_widget(self, region, kind, value):
-        """Güç: odaktaki bölgeyi aç/kapa (odak kalır). X: yalnızca o bölgeyi siler. İkisi de U ile geri alınır."""
+        """Güç: bölgeyi aç/kapa. Şekil: dikdörtgen <-> elips. Taşıma/boyut: bölgeyi ele bağlar. X: bölgeyi siler.
+
+        Hepsi U ile geri alınır.
+        """
         state = self.state
         if kind == "toggle":
             self._push_undo()
             region.enabled = not region.enabled
+            return
+        if kind == "shape":
+            self._push_undo()
+            region.shape = "rect" if region.shape == "ellipse" else "ellipse"
+            return
+        if kind in ("move", "resize"):
+            self._start_move(region, resize=kind == "resize")
             return
         if kind != "close":
             return
@@ -1136,7 +1557,7 @@ class GestureStateMachine:
         - Parmağı kapsayan bölgelerden alanı en küçük olan hedeflenir.
         - Odak kilitlidir: başka bölgenin üstünden geçmek odağı değiştirmez; yalnızca orada
           REGION_SELECT_HOLD_SECONDS sabit kalmak değiştirir. Odaktayken boşlukta sabit
-          kalmak odaktan çıkarır (boşlukta halka yalnızca odak varken çıkar).
+          kalmak odaktan çıkarır ve hedefi arka plan yapar (boşlukta halka yalnızca odak varken çıkar).
         Halka dolarken True döner (dimmer beklemeli). frame_size: (genişlik, yükseklik);
         sabitlik toleransı kare genişliğine göre ölçeklenir.
         """
@@ -1179,10 +1600,10 @@ class GestureStateMachine:
         self._hover_done = True
         state.hover_point, state.hover_progress, state.hover_exit = None, 0.0, False
         if region is None:
-            state.editing_region_id = None  # boşlukta sabit: odaktan çık
+            self.select_background()  # boşlukta sabit: odaktan çık, arka planı düzenle
         else:
             self._focus(region)
-            self._pickup = hands[0].pinch_ratio
+        self._pickup = hands[0].pinch_ratio  # parmak arası değişene kadar yeni hedefin parlaklığı oynamaz
         return False
 
     def _update_spot(self, gesture, hands):

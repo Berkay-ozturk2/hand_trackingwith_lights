@@ -10,7 +10,7 @@ import config
 class AudioMod(NamedTuple):
     """Işık motoruna giden ses modülasyonu: parlaklık çarpanları ve isteğe bağlı renk."""
 
-    base_mult: float = 1.0  # tüm kare (bölge yokken) için
+    base_mult: float = 1.0  # tüm kare (arka plan) için
     region_mult: tuple = ()  # control.regions sırasıyla
     color: tuple = None  # (R, G, B) veya None: kullanıcının rengi korunur
     orb_mult: float = 1.0  # ışık topu / portal parlaması: yoğunluk ve yarıçap çarpanı
@@ -39,6 +39,12 @@ class AudioLightMapper:
         self.style = (self.style + 1) % len(config.AUDIO_STYLES)
         self._flash = 0.0
         return self.style_name
+
+    def set_style(self, name):
+        """Adı verilen stile geçer (preset yükleme)."""
+        if name != self.style_name:
+            self.style = config.AUDIO_STYLES.index(name)
+            self._flash = 0.0
 
     def update(self, state, region_count, dt):
         """Ses durumundan kare için AudioMod üretir. Mikrofon verisi yoksa nötr (None) döner."""

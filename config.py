@@ -1,12 +1,23 @@
 """Uygulama ayarları."""
 
+import os
 from dataclasses import dataclass
 
-# Kamera
-CAMERA_INDEX = 0
+
+def _env_int(name, default, minimum):
+    """Ortam değişkenindeki tam sayı; yoksa ya da geçersizse default."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+# Kamera. KAMERA_* ortam değişkenleri (main.py argümanları da bunları kullanır) buradaki değerleri ezer.
+CAMERA_INDEX = _env_int("KAMERA_CAMERA_INDEX", 0, 0)
 # Çıktı çözünürlüğü. Kamera daha küçük kare verirse büyütülür (açılışta yazılır).
-FRAME_WIDTH = 1280  # 1080p için 1920 x 1080
-FRAME_HEIGHT = 720
+FRAME_WIDTH = _env_int("KAMERA_WIDTH", 1280, 320)  # 1080p için 1920 x 1080 (--resolution 1080p)
+FRAME_HEIGHT = _env_int("KAMERA_HEIGHT", 720, 180)
 UI_SCALE = FRAME_HEIGHT / 720  # piksel cinsinden ayarlar 720p'ye göre yazılıp bununla ölçeklenir
 DETECT_WIDTH = 960  # el algılamaya giden küçültülmüş kopyanın genişliği
 MIRROR = True
@@ -67,11 +78,22 @@ ROI_FEATHER_SIGMA = 6.0 * UI_SCALE  # kenar yumuşatma, 1/4 maske pikseli
 REGION_SELECT_HOLD_SECONDS = 0.6  # işaret parmağı bölgede (veya boşlukta) bu kadar sabit kalınca odak değişir
 REGION_SELECT_MARGIN = 15 * UI_SCALE  # bölge sınırı toleransı, piksel
 REGION_CLOSE_DWELL_SECONDS = 0.45  # odaktaki bölgenin X düğmesinde bu kadar durunca bölge silinir (tek seferlik)
-REGION_TOGGLE_DWELL_SECONDS = 0.45  # güç düğmesinde bu kadar durunca bölge açılır/kapanır (tek seferlik)
+REGION_TOGGLE_DWELL_SECONDS = 0.45  # güç, şekil, taşıma ve boyut düğmelerinde bekleme süresi (tek seferlik)
+REGION_MOVE_STILL_SECONDS = 0.6  # elle taşımada/boyutlandırmada el bu kadar sabit kalınca onaylanır
+REGION_MOVE_STILL_TOLERANCE = 0.012  # bu sırada sabit sayılan en büyük kayma (kare genişliğine oran)
+REGION_MOVE_FAST_STEP = 0.05  # el bir adımda bu kadar (kare genişliğine oran) geride kalınca izleme en hızlıdır
+REGION_MOVE_FAST_EMA = 0.9  # hızlı harekette izleme oranı; yavaşta EMA_POINTER
+REGION_MOVE_FIST_SECONDS = 0.15  # yumruk bu kadar sürünce onaylanır (tek karelik hata sayılmaz)
+REGION_MOVE_LOST_SECONDS = 3.0  # el bu kadar görünmezse bölge olduğu yerde bırakılır
+REGION_MOVE_GAIN = 1.0  # iki elle boyutlandırma: eller 1 piksel açılınca genişlik/yükseklik kaç piksel artar
+REGION_HANDLE_MARGIN = 18 * UI_SCALE  # fareyle köşe ve kenar tutamağı yakalama payı, piksel
+REGION_WHEEL_STEP = 1.08  # fare tekerleğinin bir tıkında büyütme oranı
+REGION_KEY_STEP = 2 * round(12 * UI_SCALE)  # ok tuşunun adımı, piksel; çift sayı: iki yana eşit bölünür
 REGION_WIDGET_COOLDOWN = 0.8  # iki düğme tetiklemesi arası en az bekleme
 REGION_WIDGET_GAP = 6 * UI_SCALE  # iki düğme arası
-REGION_WIDGET_SIZE = 44 * UI_SCALE  # X düğmesi kenarı, piksel
-REGION_WIDGET_INSET = 4 * UI_SCALE  # düğmenin bölge köşesinden içeri payı
+REGION_WIDGET_SIZE = 44 * UI_SCALE  # düğme kenarı, piksel
+REGION_WIDGET_OFFSET = 22 * UI_SCALE  # düğmelerin kutudan dışarı payı; tutamakların payından (REGION_HANDLE_MARGIN) büyük
+REGION_WIDGET_TOP = 82 * UI_SCALE  # düğmeler bunun üstüne çıkmaz: orada durum kapsülü var
 REGION_WIDGET_HIT_MARGIN = 6 * UI_SCALE  # parmak titremesi için düğme çevresi payı
 DIMMER_PICKUP = 0.15  # seçimden sonra parmak arası bu kadar değişmeden parlaklık oynamaz
 
@@ -124,7 +146,8 @@ class RegionState:
     mode: LightMode
     custom_rgb: tuple = None  # (R, G, B); doluysa mode yerine bu renk kullanılır
     brightness: float = 1.0  # DIMMER_MIN..1.0
-    enabled: bool = True  # False: bölgenin ışığı uygulanmaz (ayarları korunur)
+    enabled: bool = True  # False: bölgede arka plan ışığı görünür (ayarları korunur)
+    shape: str = "rect"  # "rect" | "ellipse" (bbox içine oturan elips)
 
 # Ön plan (kişi). Oda ne kadar kararırsa kararsın yüzün orta gri parlaklığı
 # bu oranın altına inmez (1.0 = orijinal).
@@ -333,6 +356,8 @@ SHAKA_TWO_HAND_HOLD_SECONDS = 0.8  # iki el kadrajdayken Shaka kilidi için kara
 WHEEL_STICKY_FINGERS = 3  # tekerlek açıkken avuç elinde en az bu kadar parmak yeter (histerezis)
 UNDO_LIMIT = 5  # geri alma yığını derinliği
 UNDO_COALESCE_SECONDS = 0.8  # sürekli ayarlar (dimmer, tekerlek) bu aralıktan sık ise tek adım sayılır
+PRESET_DIR = "presets"  # sahne presetleri (F1-F5), uygulama klasörünün altında
+PRESET_SLOTS = 5
 NOTICE_SECONDS = 1.2  # HUD bildirimi (UNDO) ekranda kalma süresi
 
 # El takibi kararlılığı
@@ -382,7 +407,10 @@ AUDIO_LIGHT_EMA = 0.35  # modulasyon sirasinda isik parlakligi icin en az EMA (k
 AUDIO_COLOR_EMA = 0.10  # BEAT renk gecisi (kare basina)
 AUDIO_PULSE_MIN = 0.85  # ORB_PASS topu/portali ve LANTERN: bas ile nabiz carpani alt siniri (sessizlik = 1.0)
 AUDIO_PULSE_MAX = 1.25  # ust sinir
-AUDIO_SOURCE = "SYS"  # "SYS": Windows sistem sesi (WASAPI loopback), "MIC": mikrofon
+# "SYS": Windows sistem sesi (WASAPI loopback), "MIC": mikrofon
+AUDIO_SOURCE = os.environ.get("KAMERA_AUDIO_SOURCE", "").upper()
+if AUDIO_SOURCE not in ("SYS", "MIC"):
+    AUDIO_SOURCE = "SYS"
 AUDIO_STYLES = ("PULSE", "BEAT", "BANDS")
 AUDIO_PALETTE = (  # BEAT: uyumlu palet, (R, G, B)
     (255, 70, 120), (255, 150, 50), (255, 220, 80), (80, 220, 160), (70, 140, 255), (170, 90, 255),
