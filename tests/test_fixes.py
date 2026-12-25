@@ -213,6 +213,7 @@ def test_dust_cores_fade_near_swarm_center():
     assert (frame.min(axis=2) >= 250).sum() == 0
 
 
+@pytest.mark.perf
 @pytest.mark.skipif(SKIP_PERF, reason="SKIP_PERF=1")
 def test_free_swarm_draw_p95_under_budget():
     swarm = steered_swarm()

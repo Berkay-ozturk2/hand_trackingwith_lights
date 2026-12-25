@@ -538,7 +538,7 @@ class VirtualLightingEngine:
         """Tüm ışık değerlerini ve bölge maskelerini hedefe doğru EMA ile yaklaştırır."""
         self._update_lantern(control, *self._size)
         # Mod değişimi yavaş, dimmer ise elin hareketini daha yakından izler.
-        dimming = control.gesture.value in ("dimmer", "spot_dim")
+        dimming = control.gesture.value == "dimmer"
         alpha = config.EMA_DIMMER if dimming else config.EMA_MODE
         off = control.lights_off
         if audio is not None and off:

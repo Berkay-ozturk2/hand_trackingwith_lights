@@ -377,6 +377,10 @@ class CrystalSwarm:
         self._dirv = np.array([0.0, -1.0], np.float32)
         self._bend = np.zeros(2, np.float32)
         self._rib_phase = 0.0
+        self._layer_buf = None  # tam çözünürlük katmanı için yeniden kullanılan tampon
+        self._coarse = False  # ışıma katmanı 1/6 ölçekte mi (yalnızca uzun köprü)
+        self._bridge = 0.0   # 0 = genişleyen huni, 1 = genişleyip daralan köprü
+        self._two = 0.0      # iki el kilidi (0..1, yumuşak)
         self._boost = 0.0
         self._pulse = 1.0
         self._wave_t = None
@@ -488,6 +492,7 @@ class CrystalSwarm:
         self._len = float(config.ORB_VORTEX_HEIGHT)
         self._dirv = np.array([0.0, -1.0], np.float32)
         self._bend[:] = 0.0
+        self._bridge = self._two = 0.0
         self._boost, self._wave_t = 0.0, None
         self._tb, self.tornado = 0.0, True
         self._t_kick = 0.0
@@ -514,16 +519,23 @@ class CrystalSwarm:
         cfg = config
         if target is not None:
             self._anchor += (np.asarray(target, np.float32) - self._anchor) * (1.0 - math.exp(-dt / cfg.ORB_VORTEX_ANCHOR_TAU))
-        # Eksen: tek elde dikey boy; iki elde alttaki el taban, üstteki el tepe (boy ve eğim canlı)
+        # Eksen: tek elde dikey boy; iki elde başlatan el taban, diğer el hedef (boy ve eğim canlı)
         if top is not None:
             self._topP += (np.asarray(top, np.float32) - self._topP) * (1.0 - math.exp(-dt / cfg.ORB_VORTEX_ANCHOR_TAU))
             v = self._topP - self._anchor
             dist = float(np.hypot(*v))
             length_t = min(max(dist, cfg.ORB_VORTEX_LEN_MIN), cfg.ORB_VORTEX_LEN_MAX)
             dir_t = v / dist if dist > 1.0 else np.array([0.0, -1.0], np.float32)
+            b_t = float(self._smooth((dist - cfg.ORB_VORTEX_BRIDGE_START)
+                                     / (cfg.ORB_VORTEX_BRIDGE_FULL - cfg.ORB_VORTEX_BRIDGE_START)))
         else:
             length_t, dir_t = cfg.ORB_VORTEX_HEIGHT, np.array([0.0, -1.0], np.float32)
-        ka = 1.0 - math.exp(-dt / 0.08)
+            b_t = 0.0
+            # ikinci el çıkınca tepe noktası mevcut uçtan dikey konuma yumuşakça iner (sıçrama yok)
+            self._topP[:] = self._anchor + self._dirv * self._len
+        self._bridge += (b_t - self._bridge) * (1.0 - math.exp(-dt / cfg.ORB_VORTEX_BRIDGE_TAU))
+        self._two += ((1.0 if top is not None else 0.0) - self._two) * (1.0 - math.exp(-dt / 0.10))
+        ka = 1.0 - math.exp(-dt / (0.04 if top is not None else 0.08))
         self._len += (length_t - self._len) * ka
         self._dirv += (dir_t - self._dirv) * ka
         self._dirv /= float(np.hypot(*self._dirv)) + 1e-6
@@ -552,12 +564,13 @@ class CrystalSwarm:
         h = h_old + cfg.ORB_VORTEX_RISE * self._t_rise * dt
         wrapped = h >= 1.0
         h = h % 1.0
-        omega = cfg.ORB_VORTEX_SPIN * (1.0 - cfg.ORB_VORTEX_SPIN_DECAY * h) * self._t_w * spin_k
+        bk = self._bridge
+        prof = (1.0 - bk) * (1.0 - cfg.ORB_VORTEX_SPIN_DECAY * h) + bk * (1.0 - cfg.ORB_VORTEX_SPIN_DECAY * np.sin(np.pi * h))
+        omega = cfg.ORB_VORTEX_SPIN * prof * self._t_w * spin_k
         self._rib_phase = (self._rib_phase + cfg.ORB_VORTEX_SPIN * 0.8 * spin_k * dt) % TAU
         th = self._t_th + omega * dt
         self._t_h, self._t_th = h.astype(np.float32), (th % TAU).astype(np.float32)
-        r = (cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_R_TOP - cfg.ORB_VORTEX_R_BOT) * h ** cfg.ORB_VORTEX_EXPONENT)
-        r = r * self._t_rj * pulse
+        r = self._vortex_radius(h) * self._t_rj * pulse
         z = np.sin(self._t_th)
         T = self._axis_points(h, r * np.cos(self._t_th), cfg.ORB_VORTEX_TILT_Y * r * z)
         self._tb = min(self._tb + dt / cfg.ORB_VORTEX_PULL_SECONDS, 1.0)
@@ -588,15 +601,31 @@ class CrystalSwarm:
         self._vscale = (1.0 + (scale - 1.0) * e).astype(np.float32)
         self._vbright = (1.0 + (bright - 1.0) * e).astype(np.float32)
 
+    def _vortex_radius(self, h):
+        """Hortum yarıçap profili: genişleyen koni ile genişleyip daralan köprünün `bridge` ile karışımı."""
+        cfg = config
+        h = np.asarray(h, np.float32)
+        r_cone = cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_R_TOP - cfg.ORB_VORTEX_R_BOT) * (h ** cfg.ORB_VORTEX_EXPONENT)
+        if self._bridge < 1e-3:
+            return r_cone
+        r_bridge = cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_BRIDGE_R_MID - cfg.ORB_VORTEX_R_BOT) * (np.sin(np.pi * h) ** 0.85)
+        return (1.0 - self._bridge) * r_cone + self._bridge * r_bridge
+
+    def _end_point(self):
+        """Hortumun tepe noktası (iki elde bükülme sıfır: tam hedef avuçta)."""
+        return self._anchor + self._dirv * self._len + self._bend * (1.0 - self._two)
+
     def _axis_points(self, h, off, dy, with_bend=True):
-        """Eksen üzerindeki h noktasından yan (off) ve derinlik (dy) kaymasıyla ekran konumları."""
+        """Eksen üzerindeki h noktasından yan (off) ve derinlik (dy) kaymasıyla ekran konumları.
+        Derinlik kayması eksen boyunca uygulanır (d=[0,-1] iken eski davranışla aynı)."""
         d = self._dirv
         perp = np.array([-d[1], d[0]], np.float32)
         c = self._anchor[None, :] + d[None, :] * (self._len * h)[:, None]
         if with_bend:
-            c = c + self._bend[None, :] * (h ** 1.5)[:, None]
+            env = (1.0 - self._two) * h ** 1.5 + self._two * 0.35 * np.sin(np.pi * h)
+            c = c + self._bend[None, :] * env[:, None]
         p = c + perp[None, :] * off[:, None]
-        p[:, 1] += dy
+        p += (-d)[None, :] * np.asarray(dy, np.float32)[:, None]
         return p.astype(np.float32)
 
     # ---- Fizik ----
@@ -746,9 +775,9 @@ class CrystalSwarm:
         """Aktif temanın primary/secondary renkleriyle aşağıdan yukarı dönen sarmal şeritler ve taban halkası
         (1/4 ölçekli katmanda; mevcut tek GaussianBlur yumuşatır)."""
         cfg = config
-        K, M = cfg.ORB_VORTEX_RIBBONS, 22
+        K, M = cfg.ORB_VORTEX_RIBBONS, (22 if scale <= 4 else 16)
         h = np.linspace(0.02, 0.98, M + 1).astype(np.float32)
-        r = (cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_R_TOP - cfg.ORB_VORTEX_R_BOT) * h ** cfg.ORB_VORTEX_EXPONENT) * self._pulse
+        r = self._vortex_radius(h) * self._pulse
         ph = self._rib_phase + np.arange(K, dtype=np.float32)[:, None] * (TAU / K)
         th = ph + cfg.ORB_VORTEX_RIBBON_TWIST * h[None, :]            # (K, M+1)
         z = np.sin(th)
@@ -768,12 +797,18 @@ class CrystalSwarm:
                                   np.clip(col * gain * dim * boost * 1.1, 0, 255).tolist(), 1, cv2.LINE_AA, 3)
         # Taban: küçük dönen halka (3 yay)
         rr = cfg.ORB_VORTEX_R_BOT * cfg.ORB_VORTEX_RING_RADIUS * self._pulse / scale
-        c = ((self._anchor - offs) / scale).astype(np.int32)
         ax = (max(int(rr), 2), max(int(rr * cfg.ORB_VORTEX_TILT_Y * 2.5), 1))
         a0 = math.degrees(self._rib_phase * 1.3)
-        for j, col in enumerate((P, S, A)):
-            cv2.ellipse(small, (int(c[0]), int(c[1])), ax, 0, a0 + 120 * j, a0 + 120 * j + 80,
-                        np.clip(col * gain * 1.2, 0, 255).tolist(), 1, cv2.LINE_AA)
+        rot = math.degrees(math.atan2(float(self._dirv[0]), -float(self._dirv[1])))  # halka eksene dik
+        rings = [(self._anchor, 1.0, 1.0)]
+        if self._bridge > 0.2:  # hedef avuçta sönümlenen eşleşik karşılama halkası (ters yönde döner)
+            rings.append((self._end_point(), self._bridge, -1.0))
+        for pt, k_ring, sgn in rings:
+            c = ((pt - offs) / scale).astype(np.int32)
+            for j, col in enumerate((P, S, A)):
+                aa = sgn * a0 + 120 * j
+                cv2.ellipse(small, (int(c[0]), int(c[1])), ax, rot, aa, aa + 80,
+                            np.clip(col * gain * 1.2 * k_ring, 0, 255).tolist(), 1, cv2.LINE_AA)
 
     # ---- Çizim ----
 
@@ -825,9 +860,9 @@ class CrystalSwarm:
         glow_r = float(self.size.max()) * config.ORB_CRYSTAL_GLOW * radius_k
         margin = glow_r * 1.6 + 8
         if self.tornado:  # sarmal şeritler çeperde: yarıçap kadar ek pay
-            margin = max(margin, config.ORB_VORTEX_R_TOP * self._pulse + 10)
+            margin = max(margin, max(config.ORB_VORTEX_R_TOP, config.ORB_VORTEX_BRIDGE_R_MID * self._bridge) * self._pulse + 10)
         fm = float(self.f_size.max()) * 1.4 + 8
-        allp = np.concatenate([self.pos, self.d_pos, self.f_pos] + ([self._anchor[None, :], (self._anchor + self._dirv * self._len + self._bend)[None, :]] if self.tornado else []), 0)
+        allp = np.concatenate([self.pos, self.d_pos, self.f_pos] + ([self._anchor[None, :], self._end_point()[None, :]] if self.tornado else []), 0)
         mn, mx = allp.min(axis=0), allp.max(axis=0)
         x1 = max(int(min(mn[0] - margin, self.pos[:, 0].min() - margin, self.f_pos[:, 0].min() - fm)), 0)
         y1 = max(int(min(mn[1] - margin, self.pos[:, 1].min() - margin, self.f_pos[:, 1].min() - fm)), 0)
@@ -839,7 +874,9 @@ class CrystalSwarm:
         roi = frame[y1:y2, x1:x2]
 
         # --- Katman 1 (1/4 ölçek): parlama + arka plan bokeh tozu + ön plan bulanık kristaller ---
-        scale = 4
+        # Uzun köprüde ROI büyür: katman 1/6'ya iner. Histerezis eşikte gidip gelmeyi (titremeyi) önler.
+        self._coarse = self.tornado and self._bridge > (0.3 if self._coarse else 0.6)
+        scale = 6 if self._coarse else 4
         sw, sh = (x2 - x1) // scale + 1, (y2 - y1) // scale + 1
         small = np.zeros((sh, sw, 3), np.uint8)
         offs = np.array([ox, oy], np.float32)
@@ -852,7 +889,7 @@ class CrystalSwarm:
         dust_cols = np.stack([P, S, A, SP], 0) * (gain * 1.3)
         dq = ((self.d_pos - offs) / scale).astype(np.int32).tolist()
         # 1/4 ölçekte yarıçap: eski /2.4 bölücüsü çoğu tozu 1 px'e indirip blur'da kaybediyordu
-        d_rad = self.d_size * d_sc * (1.0 + 0.5 * bass) / config.CRYSTAL_DUST_DIVISOR
+        d_rad = self.d_size * d_sc * (1.0 + 0.5 * bass) / config.CRYSTAL_DUST_DIVISOR * (4.0 / scale)
         dr = np.maximum(1, np.round(d_rad)).astype(np.int32)
         # Küçük noktalar blur'da enerjisini yayıp silikleşir: yarıçapı küçük olan daha parlak çizilir
         # (blur maliyeti aynı kalır). Kazanç sınırlı tutulur, üst üste binen tozlar beyaza patlamasın.
@@ -879,7 +916,12 @@ class CrystalSwarm:
         if self.tornado and config.ORB_VORTEX_RIBBONS > 0:
             self._draw_ribbons(small, offs, scale, gain, P, S, A)
         small = cv2.GaussianBlur(small, (7, 7), 1.6)
-        layer = cv2.resize(small, (x2 - x1, y2 - y1), interpolation=cv2.INTER_LINEAR)
+        lw, lh = x2 - x1, y2 - y1
+        buf = self._layer_buf
+        if buf is None or buf.shape[0] < lh or buf.shape[1] < lw:  # yalnızca büyür: kare başına ayırma yok
+            old_h, old_w = buf.shape[:2] if buf is not None else (360, 640)
+            buf = self._layer_buf = np.empty((max(lh, old_h), max(lw, old_w), 3), np.uint8)
+        layer = cv2.resize(small, (lw, lh), dst=buf[:lh, :lw], interpolation=cv2.INTER_LINEAR)
         self._draw_dust_cores(layer, offs, dust_cols, d_sc, d_br)
 
         # --- Katman 2 (tam çözünürlük): net kırık cam parçaları ---
@@ -1399,15 +1441,16 @@ class LightOrbSystem:
                 return
         else:
             self._swarm_fist = 0.0
-        hand = next((h for h in hands if h.hand_id == self._vortex_hand), None)
+        # Taban = hortumu başlatan el (kimlikle); diğer el hedef. Başlatan kaybolursa kalan ele devir.
+        hand = next((h for h in hands if h.hand_id is not None and h.hand_id == self._vortex_hand), None)
         if hand is None and hands:
             hand = hands[0]
             self._vortex_hand = hand.hand_id
         top = None
-        if len(hands) >= 2:  # iki el: alttaki taban, üstteki tepe merkezi
-            ordered = sorted(hands, key=lambda h: h.center[1], reverse=True)
-            hand, top = ordered[0], ordered[1].center
-            self._vortex_hand = hand.hand_id
+        if hand is not None:
+            other = next((h for h in hands if h is not hand), None)
+            if other is not None:
+                top = other.center
         victory = next((h for h in hands if h.pose is Gesture.VICTORY and h.hand_id is not None), None)
         if victory is not None:  # VICTORY 0.35 sn: teğetsel hızlarla dışa fırla -> SWARM
             self._victory_time += dt

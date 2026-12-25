@@ -56,6 +56,7 @@ def test_input_frame_is_not_modified():
     np.testing.assert_array_equal(frame, copy)
 
 
+@pytest.mark.perf
 @pytest.mark.parametrize("mode_index", range(len(config.MODES)))
 def test_every_mode_meets_frame_budget(mode_index):
     engine = VirtualLightingEngine()
@@ -63,6 +64,7 @@ def test_every_mode_meets_frame_budget(mode_index):
     assert p95_ms(engine, synthetic_frame(), control) < P95_LIMIT_MS
 
 
+@pytest.mark.perf
 def test_spot_meets_frame_budget():
     engine = VirtualLightingEngine()
     control = ControlState(spot_active=True,
@@ -70,6 +72,7 @@ def test_spot_meets_frame_budget():
     assert p95_ms(engine, synthetic_frame(), control) < P95_LIMIT_MS
 
 
+@pytest.mark.perf
 def test_low_light_with_person_mask_meets_frame_budget():
     engine = VirtualLightingEngine()
     mask = np.zeros((config.FRAME_HEIGHT // 4, config.FRAME_WIDTH // 4), dtype=np.float32)

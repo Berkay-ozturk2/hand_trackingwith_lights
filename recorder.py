@@ -24,21 +24,29 @@ class LandmarkRecorder:
         self._size = None
         self._start = None
         self._writer = None
+        self._lock = threading.Lock()  # add() algılama iş parçacığında, start/stop ana döngüde çalışır
         self.last_path = None
         self.active = False
 
     def start(self, now=None):
-        self._frames = []
-        self._size = None
-        self._start = time.perf_counter() if now is None else now
-        self.active = True
+        with self._lock:
+            self._frames = []
+            self._size = None
+            self._start = time.perf_counter() if now is None else now
+            self.active = True
 
     def add(self, now, raw, size):
         """raw: [(sağ/sol, (21, 2) piksel noktaları)]. Algılama iş parçacığından çağrılır."""
         if not self.active:
             return
-        self._size = size
-        self._frames.append((now - self._start, [(side, np.round(pts, 1)) for side, pts in raw]))
+        start = self._start
+        hands = [(side, np.round(pts, 1)) for side, pts in raw]
+        with self._lock:
+            # Bu arada kayıt durduysa veya yenisi başladıysa kare ona ait değildir.
+            if not self.active or start != self._start:
+                return
+            self._size = size
+            self._frames.append((now - start, hands))
 
     @property
     def elapsed(self):
@@ -52,11 +60,12 @@ class LandmarkRecorder:
         return False
 
     def stop(self):
-        if not self.active:
-            return None
-        self.active = False
-        frames, size = self._frames, self._size or (config.FRAME_WIDTH, config.FRAME_HEIGHT)
-        self._frames = []
+        with self._lock:
+            if not self.active:
+                return None
+            self.active = False
+            frames, size = self._frames, self._size or (config.FRAME_WIDTH, config.FRAME_HEIGHT)
+            self._frames = []
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = os.path.join(self._dir, f"hand_session_{stamp}.json")
         self.last_path = path

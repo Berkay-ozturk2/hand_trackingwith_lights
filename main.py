@@ -1,6 +1,7 @@
 """Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, H: durum kapsülünü gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: yardım paneli, B: landmark kaydı, ESC: çıkış."""
 
 import argparse
+import gc
 import signal
 import threading
 import time
@@ -18,6 +19,9 @@ from audio import AudioReactiveAnalyzer
 from effects import AudioLightMapper, ButterflyParticleSystem, LightOrbSystem, theme_color
 from lighting import VirtualLightingEngine, resolve_mode
 from virtual_cam import VirtualCamera
+
+# Kare döngüsü çok küçük geçici nesne üretir; sık gen0 çöp toplama p95 kare süresini sıçratır.
+gc.set_threshold(30000, 20, 20)
 
 WINDOW = "Virtual Lighting"
 ESC = 27
@@ -47,6 +51,20 @@ def put_text(frame, text, origin, size, color, thickness=1):
 
 def text_width(text, size):
     return cv2.getTextSize(text, FONT, size * config.UI_SCALE, px(1))[0][0]
+
+
+def fit_text(text, size, max_width):
+    """Yazıyı max_width piksele sığdırır; sığmazsa sonunu "..." ile kırpar (hiç yer yoksa boş)."""
+    if text_width(text, size) <= max_width:
+        return text
+    low, high = 0, len(text)  # sığan en uzun ön ek (0: "..." bile sığmayabilir)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if text_width(text[:middle].rstrip() + "...", size) <= max_width:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low].rstrip() + "..." if low else ""
 
 
 def open_camera():
@@ -199,19 +217,25 @@ def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
               (f"Regions: {regions}", regions > 0), ("VCAM: ON", vcam_on),
               (audio_text, bool(audio_text)))
     badge = "   ".join(text for text, shown in badges if shown)
-    title_w = text_width(title, 0.6)
+    x, y, radius = px(16), px(16), px(14)
+    max_width = max(frame.shape[1] - 2 * x, 2 * radius + 2)
+    # Dar karede önce rozetler, sonra başlık kırpılır; yazılar kapsülün dışına çıkmaz.
+    room = max_width - px(34) - px(16)
+    rate = fit_text(rate, 0.45, room)
     rate_w = text_width(rate, 0.45)
+    title = fit_text(title, 0.6, room - px(24) - rate_w)
+    title_w = text_width(title, 0.6)
+    badge = fit_text(badge, 0.4, room - title_w - px(24) - rate_w - px(16))
     badge_w = px(16) + text_width(badge, 0.4) if badge else 0
     width = px(34) + title_w + px(24) + rate_w + badge_w + px(16)
     height = px(38)
-    hint = ORB_HINT if orb_mode else HINT
+    hint = fit_text(ORB_HINT if orb_mode else HINT, 0.45, max_width - px(32))
     if not locked:
         width = max(width, text_width(hint, 0.45) + px(32))
         height = px(62)
 
-    x, y, radius = px(16), px(16), px(14)
     # Tüm rozetler açıkken ya da dar karede kapsül sağ kenardan taşmasın (dilim ve köşeler bozulmasın).
-    width = max(min(width, frame.shape[1] - 2 * x), 2 * radius + 2)
+    width = max(min(width, max_width), 2 * radius + 2)
     height = max(min(height, frame.shape[0] - y), 2 * radius + 2)
     area = frame[y:y + height, x:x + width]
     panel = area.copy()
@@ -228,7 +252,7 @@ def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
     put_text(frame, rate, (rate_x, y + px(25)), 0.45, (160, 160, 160))
     if badge:
         put_text(frame, badge, (rate_x + rate_w + px(16), y + px(25)), 0.4, (130, 150, 130))
-    if not locked:
+    if not locked and height >= px(62):
         put_text(frame, hint, (x + px(16), y + px(50)), 0.45, (190, 190, 190))
 
 
@@ -471,16 +495,24 @@ def draw_help(frame, orb_mode):
     title, gestures, keys_title, keys = help_lines(orb_mode)
     rows = [(title, 0.65, (255, 255, 255))] + [(t, 0.5, (235, 235, 235)) for t in gestures]
     rows += [(keys_title, 0.55, (120, 220, 255))] + [(t, 0.45, (200, 200, 200)) for t in keys]
-    gap = px(26)
-    width = max(text_width(t, size) for t, size, _ in rows) + px(40)
-    height = gap * len(rows) + px(24)
     frame_h, frame_w = frame.shape[:2]
-    x, y = (frame_w - width) // 2, max((frame_h - height) // 2, px(8))
+    max_w, max_h = frame_w - 2 * px(8), frame_h - 2 * px(8)
+    width = max(text_width(t, size) for t, size, _ in rows) + px(40)
+    height = px(26) * len(rows) + px(24)
+    # Panel kareye sığmıyorsa yazı, satır aralığı ve boşluklar birlikte küçülür.
+    k = min(1.0, max_w / width, max_h / height)
+    gap = int(px(26) * k)
+    if gap < 1:
+        return
+    pad, top = int(px(20) * k), int(px(28) * k)
+    width, height = min(int(width * k), max_w), min(gap * len(rows) + int(px(24) * k), max_h)
+    x, y = (frame_w - width) // 2, (frame_h - height) // 2
     area = frame[y:y + height, x:x + width]
     cv2.addWeighted(area, 1.0 - config.HELP_ALPHA, np.zeros_like(area), config.HELP_ALPHA, 0.0, area)
     cv2.rectangle(frame, (x, y), (x + width, y + height), (120, 120, 120), 1, cv2.LINE_AA)
     for index, (text, size, color) in enumerate(rows):
-        put_text(frame, text, (x + px(20), y + px(28) + index * gap), size, color)
+        put_text(frame, fit_text(text, size * k, width - 2 * pad),
+                 (x + pad, y + top + index * gap), size * k, color)
 
 
 def audio_hud_text(audio, mapper):
@@ -532,6 +564,21 @@ def set_orb_mode(orb, tracker, machine, enabled):
     orb.set_enabled(enabled)
     tracker.wide = enabled
     machine.set_orb_mode(enabled)
+
+
+def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mask=None,
+                 low_light=0.0, audio_mod=None, audio_state=None):
+    """Efekt fiziğini ilerletir, kareyi aydınlatır ve efektleri çizer; temiz (HUD'suz) kareyi döndürür.
+
+    Top önce güncellenir: çevre ışığı ve topun kendisi aynı karede aynı konumdadır.
+    """
+    butterflies.update(dt, control)
+    orb.update(dt, control, hands, (frame.shape[1], frame.shape[0]))
+    control.orb_status = orb.status
+    output = engine.apply(frame, control, person_mask, low_light, orb.light_source, audio_mod)
+    butterflies.draw(output)
+    orb.draw(output, audio_state)
+    return output
 
 
 def parse_args(argv=None):
@@ -618,6 +665,15 @@ def main(argv=None):
             detection.submit(frame)
             person_mask = segmenter.process(frame)
             control = machine.state
+            latest = detection.poll()
+            if latest is not None:
+                hands = latest
+                control = machine.update(hands, (frame.shape[1], frame.shape[0]))
+                if control.mode_switch:  # 3 parmak: LIGHTING <-> ORB_PASS
+                    control.mode_switch = False
+                    set_orb_mode(orb, tracker, machine, not orb.enabled)
+                    print(f"Mod: {'ORB PASS' if orb.enabled else 'LIGHTING'} (3 parmak)")
+                    control = machine.state
             if control.lantern or engine.lantern_level > 0.0:
                 control.lantern_color = theme_color(control) or (235, 245, 255)
             audio_mod = audio_state = None
@@ -631,27 +687,11 @@ def main(argv=None):
                 orb.set_audio(audio_state, audio_step, audio_map.style_name == "BEAT")
             else:
                 orb.set_audio(None, 0.0)
-            output = engine.apply(frame, control, person_mask, low_light, orb.light_source,
-                                  audio_mod)
-            latest = detection.poll()
-            if latest is not None:
-                hands = latest
-                control = machine.update(hands, (frame.shape[1], frame.shape[0]))
-                if control.mode_switch:  # 3 parmak: LIGHTING <-> ORB_PASS
-                    control.mode_switch = False
-                    set_orb_mode(orb, tracker, machine, not orb.enabled)
-                    print(f"Mod: {'ORB PASS' if orb.enabled else 'LIGHTING'} (3 parmak)")
-                    control = machine.state
-
-            # Kelebekler hem önizlemede hem yayında görünür; ışıklar tamamen kapanınca durur.
-            effect_dt = time.perf_counter() - last_effect
-            last_effect = time.perf_counter()
-            butterflies.update(effect_dt, control)
-            butterflies.draw(output)
-            # Işık topu da önizlemede ve yayında görünür; ışığı engine.apply ile karede zaten var.
-            orb.update(effect_dt, control, hands, (frame.shape[1], frame.shape[0]))
-            control.orb_status = orb.status
-            orb.draw(output, audio_state if audio_on else None)
+            # Kelebekler ve ışık topu hem önizlemede hem yayında görünür.
+            effect_now = time.perf_counter()
+            effect_dt, last_effect = effect_now - last_effect, effect_now
+            output = render_scene(engine, orb, butterflies, frame, control, hands, effect_dt,
+                                  person_mask, low_light, audio_mod, audio_state)
 
             # Yayına iskelet, seçim çerçevesi ve HUD çizilmeden önceki temiz kare gider.
             if vcam.active:

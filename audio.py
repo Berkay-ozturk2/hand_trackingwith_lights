@@ -68,7 +68,11 @@ class AudioReactiveAnalyzer:
         self.error = ""
         self._state = _SILENT
         self._stream = None
-        self._lock = threading.Lock()  # yalnızca start/stop için; get_state kullanmaz
+        self._lock = threading.Lock()  # durum alanları için, kısa tutulur; get_state kullanmaz
+        # Aygıt açma/kapama sırayla yapılır: yenisi, eskisi kapanmadan açılmaz. Önce bu kilit alınır.
+        self._device_lock = threading.Lock()
+        self._closing = []  # kapatılmayı bekleyen akışlar
+        self._session = 0  # her start/stop'ta artar; eskimiş açılış ve callback'ler yok sayılır
         self._wanted = False
         self._device_rate = 0
         self._last_feed = 0.0
@@ -106,67 +110,102 @@ class AudioReactiveAnalyzer:
     def start(self):
         """Kaynağı arka planda açar; döngüyü bekletmez. Hata olursa status 'nomic' olur."""
         with self._lock:
-            if self._wanted:
-                return
-            self._wanted = True
-            self.error = ""
-            self.note = ""
-            self._last_feed = 0.0
-        threading.Thread(target=self._open, name="audio-open", daemon=True).start()
+            if not self._wanted:
+                self._start_locked()
 
     def stop(self):
         """Kaynağı bırakır ve durumu sıfırlar."""
         with self._lock:
-            self._wanted = False
-            stream, self._stream = self._stream, None
-            self._state = _SILENT
-            self._last_feed = 0.0
-            self._streaming = False
-            self.rms = 0.0
+            self._stop_locked()
+
+    def _start_locked(self, reset=False):
+        self._wanted = True
+        self._session += 1
+        self.error = ""
+        self.note = ""
+        self._last_feed = 0.0
+        threading.Thread(target=self._open, args=(self._session, reset), name="audio-open",
+                         daemon=True).start()
+
+    def _stop_locked(self):
+        self._wanted = False
+        self._session += 1
+        self._clear_state()
+        self._streaming = False
+        stream, self._stream = self._stream, None
         if stream is not None:
-            threading.Thread(target=self._close, args=(stream,), daemon=True).start()
+            self._closing.append(stream)
+            threading.Thread(target=self._close_pending, name="audio-close", daemon=True).start()
+
+    def _clear_state(self):
+        self._state = _SILENT
+        self._last_feed = 0.0
+        self.rms = 0.0
 
     def set_source(self, source):
         """SYS <-> MIC geçişi; çalışıyorsa yeni kaynakla yeniden başlatır."""
         source = source.upper()
         with self._lock:
-            running = self._wanted
-        if source == self.source and running:
-            return
-        if running:
-            self.stop()
-        self.source = source
-        self._reset_analysis()
-        if running:
-            self.start()
+            if not self._wanted:
+                self.source = source
+                self._reset_analysis()
+            elif source != self.source:
+                self._stop_locked()
+                self.source = source
+                self._start_locked(reset=True)  # analiz, eski akış kapandıktan sonra sıfırlanır
 
     def toggle_source(self):
         self.set_source("MIC" if self.source == "SYS" else "SYS")
         return self.source
 
-    def _open(self):
-        stream = None
-        if self.source == "SYS":
-            try:
-                stream = self._open_loopback()
-            except Exception as exc:  # paket yok, loopback aygıtı yok...
-                self.note = f"loopback: {str(exc) or exc.__class__.__name__}"
-                self.source = "MIC"
-                self._reset_analysis()
-        if stream is None:
-            try:
-                stream = self._open_mic()
-            except Exception as exc:  # mikrofon yok, izin yok, sürücü hatası...
-                self.error = str(exc) or exc.__class__.__name__
-                return
-        with self._lock:
-            if self._wanted:
-                self._stream = stream
-                self._streaming = True
-                return
-        self._close(stream)  # açılırken kapatma istendi
+    def _open(self, session, reset=False):
+        with self._device_lock:
+            self._drain_closing()
+            with self._lock:
+                if session != self._session:
+                    return  # sırada beklerken kapatıldı ya da kaynak değişti
+                source = self.source
+                self._clear_state()  # kapanan akışın son bloğu yeni oturuma taşınmasın
+                if reset:
+                    self._reset_analysis()
+            stream = None
+            if source == "SYS":
+                try:
+                    stream = self._open_loopback(session)
+                except Exception as exc:  # paket yok, loopback aygıtı yok...
+                    with self._lock:
+                        if session != self._session:
+                            return  # kullanıcının yeni seçimi ezilmesin
+                        self.note = f"loopback: {str(exc) or exc.__class__.__name__}"
+                        self.source = "MIC"
+                        self._reset_analysis()
+            if stream is None:
+                try:
+                    stream = self._open_mic(session)
+                except Exception as exc:  # mikrofon yok, izin yok, sürücü hatası...
+                    with self._lock:
+                        if session == self._session:
+                            self.error = str(exc) or exc.__class__.__name__
+                    return
+            with self._lock:
+                if session == self._session:
+                    self._stream = stream
+                    self._streaming = True
+                    return
+            self._close(stream)  # açılırken kapatma istendi
 
-    def _open_mic(self):
+    def _close_pending(self):
+        with self._device_lock:
+            self._drain_closing()
+
+    def _drain_closing(self):
+        """Bekleyen akışları kapatır; _device_lock tutulurken çağrılır."""
+        with self._lock:
+            streams, self._closing = self._closing, []
+        for stream in streams:
+            self._close(stream)
+
+    def _open_mic(self, session):
         import sounddevice as sd
 
         device = self.device if self.device is not None else self._real_input_device(sd)
@@ -176,7 +215,8 @@ class AudioReactiveAnalyzer:
         self.device_name = str(info["name"])
         stream = sd.InputStream(
             device=device, channels=1, samplerate=rate,
-            blocksize=self.blocksize, dtype="float32", callback=self._callback,
+            blocksize=self.blocksize, dtype="float32",
+            callback=lambda indata, *_: self._on_samples(session, indata[:, 0], self._stream_rate()),
         )
         stream.start()
         return stream
@@ -198,7 +238,7 @@ class AudioReactiveAnalyzer:
             pass
         return None
 
-    def _open_loopback(self):
+    def _open_loopback(self, session):
         """Aktif Windows çıkış aygıtının sesini WASAPI loopback ile yakalar (pyaudiowpatch)."""
         import pyaudiowpatch as pyaudio
 
@@ -211,13 +251,10 @@ class AudioReactiveAnalyzer:
             self.device_name = str(info["name"])
 
             def callback(data, frame_count, time_info, status):
-                try:
-                    x = np.frombuffer(data, np.float32)
-                    if channels > 1:
-                        x = x[: x.size - x.size % channels].reshape(-1, channels).mean(axis=1)
-                    self.feed_samples(x, rate)
-                except Exception as exc:
-                    self.error = str(exc) or exc.__class__.__name__
+                x = np.frombuffer(data, np.float32)
+                if channels > 1:
+                    x = x[: x.size - x.size % channels].reshape(-1, channels).mean(axis=1)
+                self._on_samples(session, x, rate)
                 return (None, pyaudio.paContinue)
 
             stream = pa.open(format=pyaudio.paFloat32, channels=channels, rate=rate, input=True,
@@ -236,9 +273,12 @@ class AudioReactiveAnalyzer:
         except Exception:
             pass
 
-    def _callback(self, indata, frames, time_info, status):
+    def _on_samples(self, session, samples, rate):
+        """Akış callback'i; kapatılmakta olan eski akışın verisini yok sayar."""
+        if session != self._session:
+            return
         try:
-            self.feed_samples(indata[:, 0], self._stream_rate())
+            self.feed_samples(samples, rate)
         except Exception as exc:  # callback içinde istisna akışı öldürür
             self.error = str(exc) or exc.__class__.__name__
 

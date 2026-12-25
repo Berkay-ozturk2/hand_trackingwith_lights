@@ -32,7 +32,10 @@ def hit(rects, x, y):
 
 
 def draw(frame, region, rects, hover_idx, hover_progress, fired_idx):
-    """Güç ve X düğmelerini, parmağın üstündeki düğmenin dolum halkasıyla çizer."""
+    """Güç ve X düğmelerini, parmağın üstündeki düğmenin dolum halkasıyla çizer.
+
+    fired_idx: az önce tetiklenen düğme; kısa süre sarı dış çerçeveyle vurgulanır.
+    """
     thick = max(2, round(2 * config.UI_SCALE))
     for idx, (x1, y1, x2, y2) in enumerate(rects):
         active = idx == hover_idx
@@ -55,6 +58,9 @@ def draw(frame, region, rects, hover_idx, hover_progress, fired_idx):
         else:
             cv2.line(frame, (x1 + pad, y1 + pad), (x2 - pad, y2 - pad), glyph, thick, cv2.LINE_AA)
             cv2.line(frame, (x2 - pad, y1 + pad), (x1 + pad, y2 - pad), glyph, thick, cv2.LINE_AA)
+        if idx == fired_idx:
+            cv2.rectangle(frame, (x1 - thick, y1 - thick), (x2 + thick, y2 + thick), (0, 255, 255),
+                          thick, cv2.LINE_AA)
         if idx == hover_idx and hover_progress > 0:
             radius = (x2 - x1) // 2 + 4
             cv2.ellipse(frame, center, (radius, radius), -90, 0, 360 * hover_progress,

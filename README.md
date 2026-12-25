@@ -44,12 +44,19 @@ python main.py --headless      # pencere açmadan çalış (sanal kamera otomati
 
 | Tuş | İşlev |
 |---|---|
-| `L` | Kilit |
+| `L` | Aydınlatma: kilit; Işık Paslaşma: topu tut/bırak |
 | `Tab` / `1-9` | Bölge seç |
 | `Z` | Seçili bölgeyi sil |
 | `R` | Tüm bölgeleri sil |
+| `U` | Son bölge/ışık işlemini geri al |
+| `O` | Işıkları kapat/aç |
 | `V` | Sanal kamera aç/kapat |
 | `T` | Işık Paslaşma modu |
+| `C` | Işık Paslaşma: top rengi / kristal teması |
+| `X` | Işık Paslaşma: topu kaldır |
+| `M` | Sese tepkili ışık aç/kapat |
+| `A` | Ses stili (`M` açıkken) |
+| `S` | Ses kaynağı: sistem sesi / mikrofon (`M` açıkken) |
 | `H` | Durum kapsülünü gizle |
 | `D` | El iskeleti, poz etiketi ve eşik göstergesi |
 | `K` / `?` | Yardım paneli |
@@ -89,5 +96,7 @@ python -m pytest
 | `tests/test_recorder.py` | Landmark kaydı: dosya biçimi, kaydet/oku, kayıttan oynatma |
 | `tests/test_performance.py` | Işık motoru: 1280x720 karede p95 < 33 ms (her mod, spot, düşük ışık) |
 | `tests/test_fixes.py` | Kristal sürüsü ses-fizik senkronu ve beat_id, bokeh/ROI ve çizim süresi (p95 < 2.5 ms), portal ışığı, fener/hover, ses RMS sıfırlama, HUD taşması |
+| `tests/test_tornado_bridge.py` | İki elli kristal hortumu: taban eli, huni/köprü biçimi, el devri, katman tamponu ve çizim süresi (p95 < 2.6 ms) |
+| `tests/test_runtime_safety.py` | Top ve çevre ışığının aynı karede olması, kayıt/ses eşzamanlılığı, HUD ve yardım panelinin kareye sığması, aynasız görüntüde avuç yönü |
 
-Performans testleri makineye bağlıdır; yavaş bir makinede `SKIP_PERF=1` ile atlanabilir, sınır `PERF_P95_MS` ile değiştirilebilir.
+Performans testleri makineye bağlıdır; `python -m pytest -m "not perf"` ile dışarıda bırakılır veya yavaş bir makinede `SKIP_PERF=1` ile atlanabilir, sınır `PERF_P95_MS` ile değiştirilebilir.

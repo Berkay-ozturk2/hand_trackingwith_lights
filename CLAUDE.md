@@ -31,11 +31,18 @@ Her sorumluluk ayrı modülde tutulur:
 
 ## Testler
 
-- Kamera ve mikrofon açmadan çalışır: sanal ortamın Python'u ile `python -m pytest` (pytest yoksa önce `pip install -r requirements-dev.txt`)
-- `tests/` altında hareket sınıflandırma, durum makinesi (örnek kayıtla uçtan uca), landmark kaydı ve ışık motoru performansı (1280x720, p95 < 33 ms) testleri var.
+- Kamera ve mikrofon açmadan çalışır: sanal ortamın Python'u ile `python -m pytest` (pytest yoksa önce `pip install -r requirements-dev.txt`); süre testleri hariç: `python -m pytest -m "not perf"`
+- `tests/` altında hareket sınıflandırma, durum makinesi (örnek kayıtla uçtan uca), landmark kaydı, iki elli hortum köprüsü ve ışık motoru performansı (1280x720, p95 < 33 ms) testleri var.
 - Örnek kayıt: `recordings/hand_session_20261215_205331.json`; yeni kayıtlar `.gitignore` ile repo dışında tutulur.
 - Kod değişikliği, testler geçince biter.
 - `main.py` kamerayı açıp `cv2.imshow` ile sonsuz döngüye girer; doğrulama için çalıştırılmaz.
+
+## Opus 5.6 Çalışma Kuralları
+
+- Değişen modülün testleri bir kez, tüm test paketi yalnızca işin sonunda bir kez çalıştırılır. İstenmedikçe benchmark veya eski/yeni kıyaslaması yapılmaz.
+- Kapsam dışında fark edilen hata ve iyileştirmeler düzenlenmez, yalnızca yanıtın sonunda listelenir.
+- Harici inceleme ve bot önerileri uygulanmadan önce kod tabanında bağımsız olarak doğrulanır.
+- Çok adımlı işlerde ilk düzenlemeden önce 2-3 cümlelik plan verilir.
 
 ## Güncel Bilgi
 
