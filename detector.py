@@ -314,6 +314,9 @@ class ControlState:
 
     mode_index: int = 0
     lights_off: bool = False
+    split_rim: bool = True  # G tuşu: kişinin sol ve sağ kenarı ayrı renkte
+    bokeh: str = "OFF"  # F tuşu: config.BACKGROUND_BLUR kademesi
+    back_aura: str = "OFF"  # E tuşu: config.BACK_AURA_MODES
     dimmer: float = 1.0
     spot_active: bool = False
     spot_center: tuple = None  # el görünmüyorsa None
@@ -359,6 +362,18 @@ class ControlState:
     @property
     def mode(self):
         return config.LIGHTS_OFF if self.lights_off else config.MODES[self.mode_index]
+
+    def cycle_bokeh(self):
+        """F tuşu: bir sonraki arka plan bulanıklığı kademesine geçer ve adını döndürür."""
+        levels = list(config.BACKGROUND_BLUR)
+        self.bokeh = levels[(levels.index(self.bokeh) + 1) % len(levels)]
+        return self.bokeh
+
+    def cycle_back_aura(self):
+        """E tuşu: kişi arkası ses katmanının bir sonraki moduna geçer ve adını döndürür."""
+        modes = config.BACK_AURA_MODES
+        self.back_aura = modes[(modes.index(self.back_aura) + 1) % len(modes)]
+        return self.back_aura
 
     @property
     def editing(self):
@@ -502,6 +517,37 @@ class GestureStateMachine:
     def toggle_lights(self):
         """O tuşu: tüm ışıkları kapatır/açar."""
         self.state.lights_off = not self.state.lights_off
+
+    def cycle_mode(self):
+        """N tuşu ve ZAFER: seçili bölgeyi, yoksa sahneyi sıradaki hazır moda geçirir."""
+        state = self.state
+        if state.lights_off:
+            return
+        self._push_undo()
+        region = state.selected
+        if region:
+            index = (config.MODES.index(region.mode) + 1) % len(config.MODES)
+            region.mode, region.custom_rgb = config.MODES[index], None
+        else:
+            state.mode_index = (state.mode_index + 1) % len(config.MODES)
+            state.custom_rgb = None  # hazır modlara dön
+        state.wheel_pick = None
+
+    def adjust_dimmer(self, delta):
+        """+/- tuşları: seçili bölgenin, yoksa sahnenin parlaklığını delta kadar değiştirir."""
+        state = self.state
+        if state.lights_off:
+            return
+        region = state.selected
+        current = region.brightness if region else state.dimmer
+        level = min(max(round(current + delta, 2), config.DIMMER_MIN), 1.0)
+        if level == current:
+            return  # sınırda: geri alma yığınına boş adım eklenmez
+        self._push_undo("dim")
+        if region:
+            region.brightness = level
+        else:
+            state.dimmer = level
 
     def _stop_three(self):
         self._three_since = None
@@ -1245,19 +1291,9 @@ class GestureStateMachine:
         now = self._clock()
         if self._fired or now - self._last_trigger < config.COOLDOWN_SECONDS:
             return
-        state = self.state
-        if not state.lights_off:
-            self._push_undo()
-            region = state.selected
-            if region:
-                index = (config.MODES.index(region.mode) + 1) % len(config.MODES)
-                region.mode, region.custom_rgb = config.MODES[index], None
-            else:
-                state.mode_index = (state.mode_index + 1) % len(config.MODES)
-                state.custom_rgb = None  # hazır modlara dön
-            state.wheel_pick = None
-        else:
+        if self.state.lights_off:
             return
+        self.cycle_mode()
         self._fired = True
         self._last_trigger = now
 

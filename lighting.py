@@ -4,6 +4,7 @@ Bölge yoksa tek bir görünüm tüm kareye uygulanır. Bölge varsa her bölgen
 görünümü (mod, renk, parlaklık) ve maskesi olur; bölge dışı orijinal kalır.
 """
 
+import colorsys
 import time
 
 import cv2
@@ -16,6 +17,8 @@ _LEVELS = np.linspace(0.0, 1.0, 256, dtype=np.float32)
 _MID = 128.0 / 255.0
 _LUMA = np.array((0.114, 0.587, 0.299), np.float32)  # B, G, R
 _VISIBLE = 0.004  # bunun altındaki maske değeri 8 bit görüntüde fark yaratmaz
+_DILATE = np.ones((3, 3), np.uint8)
+_MIN_WEIGHT = np.float32(1e-3)  # bulanıklıkta kişi piksellerinin payı
 
 
 def build_lut(gamma, tint):
@@ -39,6 +42,13 @@ def gamma_for_gain(gain, tint):
     return float(np.log(_MID) / np.log(_MID * gain))
 
 
+def opposite_rim(rgb):
+    """Seçilen (R, G, B) rengine uyumlu karşı kenar tonu, (B, G, R)."""
+    hue, saturation, value = colorsys.rgb_to_hsv(*(v / 255.0 for v in rgb))
+    shifted = colorsys.hsv_to_rgb((hue + config.CUSTOM_RIM_HUE_SHIFT) % 1.0, saturation, value)
+    return tuple(round(v * 255) for v in reversed(shifted))
+
+
 def custom_mode(rgb):
     """Seçilen (R, G, B) renginden atmosfer modu üretir."""
     bgr = rgb[::-1]
@@ -47,7 +57,8 @@ def custom_mode(rgb):
         for value in bgr
     )
     return config.LightMode(
-        "Custom RGB", config.CUSTOM_DARKEN, tint, config.CUSTOM_VIGNETTE, tuple(bgr)
+        "Custom RGB", config.CUSTOM_DARKEN, tint, config.CUSTOM_VIGNETTE, tuple(bgr),
+        opposite_rim(rgb),
     )
 
 
@@ -163,20 +174,27 @@ class TemporalDenoiser:
         return self._previous
 
 
+def _rim_right_target(mode, split_rim):
+    """Sağ kenarın hedef rengi; çift renk kapalıysa veya modda tanımsızsa soldakiyle aynı."""
+    split = split_rim and mode.rim_right is not None
+    return np.array(mode.rim_right if split else mode.rim, np.float32)
+
+
 class _Look:
     """Bir görünümün EMA ile yumuşatılan ışık değerleri."""
 
-    def __init__(self, mode, brightness, lights_off):
+    def __init__(self, mode, brightness, lights_off, split_rim=True):
         self.gamma, self.tint, self.front_gamma, self.front_tint = targets(
             mode, brightness, lights_off
         )
         self.vignette = mode.vignette
         self.rim = np.array(mode.rim, np.float32)
+        self.rim_right = _rim_right_target(mode, split_rim)
         self.lift = _lift_target(mode, brightness, lights_off)
         self._gain_key = None
         self._gain = None
 
-    def update(self, mode, brightness, lights_off, alpha):
+    def update(self, mode, brightness, lights_off, alpha, split_rim=True):
         """alpha: parlaklık geçiş hızı (dimmer sırasında daha hızlı)."""
         self.lift = _ema(self.lift, _lift_target(mode, brightness, lights_off), config.EMA_MODE)
         gamma, tint, front_gamma, front_tint = targets(mode, brightness, lights_off)
@@ -186,6 +204,9 @@ class _Look:
         self.front_tint = _ema(self.front_tint, front_tint, config.EMA_MODE)
         self.vignette = _ema(self.vignette, mode.vignette, config.EMA_MODE)
         self.rim = _ema(self.rim, np.array(mode.rim, np.float32), config.EMA_MODE)
+        self.rim_right = _ema(
+            self.rim_right, _rim_right_target(mode, split_rim), config.EMA_MODE
+        )
 
     def vignette_gain(self, falloff, rect):
         """rect alanının uint8 vinyet kazancı (255 = 1.0); değer veya alan değişmedikçe yeniden kullanılır."""
@@ -235,6 +256,7 @@ class VirtualLightingEngine:
         self._spot_lut = byte_lut(config.SPOT_GAMMA, config.SPOT_TINT)
         self.spot_radius = float(config.SPOT_RADIUS)
         self.low_light = 0.0
+        self.blur_sigma = 0.0  # arka plan bulanıklığı, tam kare pikseli
         self._denoiser = TemporalDenoiser()
         self._size = None
         self._orb_kernel = self._bake_orb_kernel()
@@ -253,6 +275,8 @@ class VirtualLightingEngine:
         kare arka plan sayılır.
         low_light: 0 (aydınlık) .. 1 (karanlık). Arttıkça netleştirme kısılır,
         zamansal gürültü süzgeci ve gölge kaldıran screen katkısı devreye girer.
+        control.split_rim: kişinin sol ve sağ kenarı modun iki ayrı rengiyle aydınlanır.
+        control.bokeh: config.BACKGROUND_BLUR kademesi; kişi net kalır, arka plan bulanıklaşır.
         control.regions boş değilse efektler yalnızca bölgelerde görünür.
         orb: (x, y, (B, G, R), yoğunluk) hareketli radyal ışık kaynağı (Işık Paslaşma topu)
         veya None; çevresindeki yüzleri ve elleri gerçekten aydınlatır.
@@ -300,7 +324,37 @@ class VirtualLightingEngine:
         amount = config.SHARPEN_STRENGTH * (1.0 - min(max(low_light, 0.0), 1.0))
         if amount > 0.005:
             self._sharpen(output, amount)
+        # Netleştirmeden sonra: kişinin kenar parlaması da bulanıklıkla silinir.
+        if person_mask is not None and self.blur_sigma > 0.0:
+            self._blur_background(output, person_mask)
         return output
+
+    def _blur_background(self, image, person_mask):
+        """Kişiyi net bırakıp arka planı 1/4 çözünürlükte bulanıklaştırır (yerinde).
+
+        Normalize konvolüsyon: blur(arka plan * ağırlık) / blur(ağırlık). Kişi pikselleri
+        ortalamaya girmediği için renkleri çevresine hale olarak taşmaz.
+        """
+        height, width = person_mask.shape
+        small = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+        # Maske 1 piksel genişletilir: kenardaki karışık renkler de dışarıda kalır. Alt sınır,
+        # bölmeyi güvenli tutar ve çevresinde arka plan olmayan yerde düz bulanıklığa döner.
+        weight = np.maximum(1.0 - cv2.dilate(person_mask, _DILATE), _MIN_WEIGHT)
+        blue, green, red = cv2.split(small.astype(np.float32))
+        layers = cv2.merge((blue * weight, green * weight, red * weight, weight))
+        sigma = self.blur_sigma / config.MASK_SCALE
+        size = 2 * int(np.ceil(2.5 * sigma)) + 1
+        layers = cv2.GaussianBlur(layers, (size, size), sigma)
+        small = cv2.convertScaleAbs(layers[..., :3] / layers[..., 3:])
+        blurred = cv2.resize(small, self._size, dst=self._lit, interpolation=cv2.INTER_LINEAR)
+
+        keep, share = self._person, self._person_inverse
+        # Açılış/kapanış: 1/4 katmanın kendi yumuşaklığı bir anda belirmesin.
+        mix = min(2.0 * self.blur_sigma / config.BACKGROUND_BLUR["SOFT"], 1.0)
+        if mix < 1.0:
+            share = np.multiply(share, np.float32(mix), out=self._inverse)
+            keep = np.subtract(1.0, share, out=self._alpha)
+        cv2.blendLinear(image, blurred, keep, share, dst=image)
 
     def _sharpen(self, image, amount):
         """Hafif unsharp mask: image + s * (image - bulanık). Yerinde değiştirir."""
@@ -330,9 +384,14 @@ class VirtualLightingEngine:
             )
             x, y, w, h = rect
             # Renk 1/4 çözünürlükte uygulanır; tam boyda yalnızca toplama kalır.
-            color = look.rim * np.float32(config.RIM_STRENGTH)
+            strength = np.float32(config.RIM_STRENGTH)
+            both, left, right = (part[y:y + h, x:x + w, None] for part in edge)
+            if np.abs(look.rim - look.rim_right).max() < 0.5:
+                light = both * (look.rim * strength)
+            else:
+                light = left * (look.rim * strength) + right * (look.rim_right * strength)
             rim = cv2.resize(
-                cv2.convertScaleAbs(edge[y:y + h, x:x + w, None] * color),
+                cv2.convertScaleAbs(light),
                 (w * config.MASK_SCALE, h * config.MASK_SCALE),
                 interpolation=cv2.INTER_LINEAR,
             )
@@ -356,7 +415,7 @@ class VirtualLightingEngine:
         cv2.add(out, lift, dst=out)
 
     def _prepare_person(self, person_mask):
-        """Kare başına bir kez: tam boy kişi alfası ve 1/4 kenar ışığı haritası."""
+        """Kare başına bir kez: tam boy kişi alfası ve 1/4 kenar ışığı haritaları (tümü, sol, sağ)."""
         if person_mask is None:
             return None
         cv2.resize(person_mask, self._size, dst=self._person, interpolation=cv2.INTER_LINEAR)
@@ -366,9 +425,13 @@ class VirtualLightingEngine:
         gx = cv2.Sobel(soft, cv2.CV_32F, 1, 0)
         gy = cv2.Sobel(soft, cv2.CV_32F, 0, 1)
         # Maske yukarıdan aşağı artıyorsa (gy > 0) üst kenardır; alt kenarlar ışık almaz.
-        facing = (np.abs(gx) + np.maximum(gy, 0.0)) / (cv2.magnitude(gx, gy) + 1e-6)
+        slope = cv2.magnitude(gx, gy) + 1e-6
+        facing = (np.abs(gx) + np.maximum(gy, 0.0)) / slope
         # person_mask ile çarpım, ışığın arka plana taşmasını önler.
-        return person_mask * np.clip(2.0 * (1.0 - soft), 0.0, 1.0) * np.minimum(facing, 1.0)
+        edge = person_mask * np.clip(2.0 * (1.0 - soft), 0.0, 1.0) * np.minimum(facing, 1.0)
+        # Sol kenarda (gx > 0) pay 1, sağda (gx < 0) 0; üst kenarda ikisi yumuşakça karışır.
+        left = edge * (0.5 + 0.5 * gx / slope)
+        return edge, left, edge - left
 
     def _area(self, rect):
         x, y, w, h = rect
@@ -541,6 +604,10 @@ class VirtualLightingEngine:
         dimming = control.gesture.value == "dimmer"
         alpha = config.EMA_DIMMER if dimming else config.EMA_MODE
         off = control.lights_off
+        goal = config.BACKGROUND_BLUR[control.bokeh]
+        self.blur_sigma = _ema(self.blur_sigma, goal, config.EMA_BLUR)
+        if goal == 0.0 and self.blur_sigma < 0.1:
+            self.blur_sigma = 0.0
         if audio is not None and off:
             audio = None
         base_mode, brightness = resolve_mode(control), control.dimmer
@@ -549,7 +616,7 @@ class VirtualLightingEngine:
             brightness = _audio_brightness(brightness, audio.base_mult)
             if audio.color is not None:
                 base_mode = custom_mode(audio.color)
-        self.base.update(base_mode, brightness, off, alpha)
+        self.base.update(base_mode, brightness, off, alpha, control.split_rim)
         self._update_layers(control, alpha, audio)
 
         if control.spot_center is not None:
@@ -587,11 +654,11 @@ class VirtualLightingEngine:
                 # Tam kareden ilk bölgeye geçerken bölgenin içi sönüp yanmasın.
                 layer = self.layers[key] = _Layer(
                     self._target_mask(region.bbox),
-                    _Look(mode, brightness, control.lights_off),
+                    _Look(mode, brightness, control.lights_off, control.split_rim),
                     visible_now=self.base_weight >= 1.0,
                 )
             layer.alive = True
-            layer.look.update(mode, brightness, control.lights_off, alpha)
+            layer.look.update(mode, brightness, control.lights_off, alpha, control.split_rim)
 
         for key, layer in list(self.layers.items()):
             goal = layer.target if layer.alive else 0.0

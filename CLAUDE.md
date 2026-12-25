@@ -13,10 +13,18 @@ Her sorumluluk ayrı modülde tutulur:
 
 | Modül | Sorumluluk |
 |---|---|
-| `main.py` | Kamera döngüsü |
+| `main.py` | Kamera döngüsü, komut satırı ve klavye/mod yönetimi |
+| `hud.py` | Önizleme çizimleri: durum kapsülü, alt kısayol şeridi, yardım penceresi, bölge ve debug göstergeleri |
 | `detector.py` | El ve segmentasyon algılama |
 | `lighting.py` | Sanal ışık motoru |
-| `effects.py` | Işık küreleri (Işık Paslaşma), kelebek parçacıkları ve sese tepki veren ışık eşlemesi |
+| `effects/` | Görsel efektler paketi; `from effects import ...` ile kullanılır |
+| `effects/common.py` | Ortak sabitler ve yardımcılar (tema rengi, parlama sprite'ı) |
+| `effects/butterfly.py` | Kelebek parçacıkları |
+| `effects/crystals.py` | Kristal sürüsü, hortum ve iki el arası köprü |
+| `effects/orb.py` | Işık Paslaşma topu, portal ve kuyruk |
+| `effects/audio_mapper.py` | Sese tepki veren ışık eşlemesi |
+| `effects/audio_wave.py` | Önizlemenin sol altındaki neon ses dalgası (`M` ile ses açıkken) |
+| `effects/back_aura.py` | Kişinin arkasında kalan ses tepkili hale ve yay spektrumu |
 | `colorwheel.py` | RGB renk tekeri (renk hesabı ve görseli) |
 | `regionbar.py` | Bölge düzenleme çubuğu (düğme yerleşimi, isabet testi, çizim) |
 | `audio.py` | Mikrofon analizi: seviye, Bas/Mid/Tiz bantları, bas vuruşu (sounddevice) |

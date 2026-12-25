@@ -32,6 +32,7 @@ class AudioState(NamedTuple):
     beat: bool = False  # son ~0.1 sn içinde vuruş oldu
     beat_id: int = 0  # her vuruşta artar; kareler arasında vuruş kaçırmamak için
     available: bool = False  # mikrofon verisi akıyor
+    spectrum: tuple = ()  # AUDIO_SPECTRUM_BANDS logaritmik bant (pes -> tiz), 0..1
 
 
 _SILENT = AudioState()
@@ -289,11 +290,11 @@ class AudioReactiveAnalyzer:
 
     def _reset_analysis(self):
         self._rate = 0
-        self._history = deque()  # (süre, (seviye, bas, mid, tiz)) AGC penceresi
+        self._history = deque()  # (süre, (seviye, bas, mid, tiz, *spektrum)) AGC penceresi
         self._history_seconds = 0.0
         self._bass_recent = deque()  # (süre, normalize bas) vuruş ortalaması için
         self._bass_recent_seconds = 0.0
-        self._smooth = np.zeros(4, np.float64)
+        self._smooth = np.zeros(4 + config.AUDIO_SPECTRUM_BANDS, np.float64)
         self._clock = 0.0  # akış zamanı (örneklerden), duvar saatinden bağımsız
         self._last_beat = -1e9
         self._beat_id = 0
@@ -313,7 +314,7 @@ class AudioReactiveAnalyzer:
         rms = float(np.sqrt(np.mean(x * x)))
         self.rms = rms
         if rms < self.noise_floor:
-            raw = np.zeros(4, np.float64)
+            raw = np.zeros_like(self._smooth)
         else:
             raw = np.concatenate(([rms], self._band_rms(x, samplerate)))
             raw = np.maximum(raw - 0.5 * self.noise_floor, 0.0)
@@ -324,6 +325,9 @@ class AudioReactiveAnalyzer:
         while self._history_seconds - self._history[0][0] >= config.AUDIO_AGC_SECONDS:
             self._history_seconds -= self._history.popleft()[0]
         peak = np.max([values for _, values in self._history], axis=0)
+        # Spektrum bantları tek başına normalize edilseydi zayıf bantlar (pencere sızıntısı) da 1'e
+        # çıkar, spektrumun şekli kaybolurdu: bölen, en güçlü bandın belirli bir payından az olamaz.
+        peak[4:] = np.maximum(peak[4:], config.AUDIO_SPECTRUM_SHARE * peak[4:].max())
         norm = np.clip(raw / np.maximum(peak, config.AUDIO_AGC_MIN_RANGE), 0.0, 1.0)
 
         beat = self._detect_beat(norm[1], duration)
@@ -341,10 +345,12 @@ class AudioReactiveAnalyzer:
         self._state = AudioState(
             float(s[0]), float(s[1]), float(s[2]), float(s[3]),
             self._clock - self._last_beat <= _BEAT_FLASH_SECONDS, self._beat_id, True,
+            tuple(s[4:].tolist()),
         )
         return beat
 
     def _band_rms(self, x, rate):
+        """Bas, mid, tiz ve ardından spektrum bantlarının RMS değerleri (tek FFT)."""
         n = x.size
         window, edges, norm = self._window_for(n, rate)
         power = np.abs(np.fft.rfft(x * window)) ** 2
@@ -359,7 +365,9 @@ class AudioReactiveAnalyzer:
             window = np.hanning(n).astype(np.float32)
             freqs = np.fft.rfftfreq(n, 1.0 / rate)
             edges = []
-            for low, high in config.AUDIO_BANDS:
+            # Pes spektrum bantları FFT çözünürlüğünden (~43 Hz) dardır; en yakın üst kutuyu paylaşırlar.
+            limits = np.geomspace(*config.AUDIO_SPECTRUM_RANGE, config.AUDIO_SPECTRUM_BANDS + 1)
+            for low, high in (*config.AUDIO_BANDS, *zip(limits[:-1], limits[1:])):
                 lo = int(np.searchsorted(freqs, low, side="left"))
                 hi = int(np.searchsorted(freqs, high, side="left"))
                 edges.append((lo, max(hi, lo + 1)))

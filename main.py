@@ -1,4 +1,4 @@
-"""Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, H: durum kapsülünü gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: yardım paneli, B: landmark kaydı, ESC: çıkış."""
+"""Kamera döngüsü. L: kilit, Tab/1-9: bölge seç, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, ESC: çıkış."""
 
 import argparse
 import gc
@@ -7,64 +7,31 @@ import threading
 import time
 
 import cv2
-import numpy as np
 
-import colorwheel
 import config
-import regionbar
-from detector import (AsyncPersonSegmenter, Gesture, GestureStateMachine, HandTracker,
+from detector import (AsyncPersonSegmenter, GestureStateMachine, HandTracker,
                       LatestFrameWorker, PersonSegmenter)
 from recorder import LandmarkRecorder
 from audio import AudioReactiveAnalyzer
-from effects import AudioLightMapper, ButterflyParticleSystem, LightOrbSystem, theme_color
-from lighting import VirtualLightingEngine, resolve_mode
+from effects import (AudioLightMapper, AudioWaveVisualizer, BackAuraSystem,
+                     ButterflyParticleSystem, LightOrbSystem, theme_color)
+# Bir kısmı burada kullanılmaz; main.draw_hud, main.px gibi erişimler için içe aktarılı tutulur.
+from hud import (FONT, ORB_HINT, append_shortcut_bar, audio_hud_text, draw_audio_debug, draw_audio_meter,
+                 draw_color_wheel, draw_debug_block, draw_framing, draw_help, draw_hold,
+                 draw_hover, draw_hud, draw_notice, draw_orb_speed, draw_pose_label, draw_rec,
+                 draw_region_toolbar, draw_regions, fit_text, help_lines, put_text, px,
+                 render_help_window, shortcut_items, text_width)
+from lighting import VirtualLightingEngine
 from virtual_cam import VirtualCamera
 
 # Kare döngüsü çok küçük geçici nesne üretir; sık gen0 çöp toplama p95 kare süresini sıçratır.
 gc.set_threshold(30000, 20, 20)
 
 WINDOW = "Virtual Lighting"
+HELP_WINDOW = "Virtual Lighting - Help"
 ESC = 27
 TAB = 9
-SELECTED = (0, 255, 255)  # seçili bölge vurgusu
-
-FONT = cv2.FONT_HERSHEY_SIMPLEX
-ORB_HINT = ("Swipe: throw | Fist: grip | 5 fingers 0.8s: Portal | Victory: crystals | 5 wide: tornado"
-            " | C: color | L: lock | X: clear | 3: lighting")
-HINT = "Fist 2s:Lantern | 1 hold:Edit region | 2:Mode | Open:Spot | Pinch x2:Region | Open+1:Color | 3:Switch mode | U:Undo"
-PANEL = (24, 24, 24)
-PANEL_ALPHA = 0.65
-LOCKED_DOT = (0, 90, 255)  # turuncu-kırmızı
-ACTIVE_DOT = (80, 220, 80)
-PREVIEW_SIZE = (1280, 720)  # açılıştaki pencere boyutu; büyütülürse tam çözünürlük görünür
-
-
-def px(value):
-    """720p'ye göre yazılmış piksel ölçüsünü çıktı çözünürlüğüne ölçekler."""
-    return max(1, round(value * config.UI_SCALE))
-
-
-def put_text(frame, text, origin, size, color, thickness=1):
-    cv2.putText(frame, text, origin, FONT, size * config.UI_SCALE, color, px(thickness),
-                cv2.LINE_AA)
-
-
-def text_width(text, size):
-    return cv2.getTextSize(text, FONT, size * config.UI_SCALE, px(1))[0][0]
-
-
-def fit_text(text, size, max_width):
-    """Yazıyı max_width piksele sığdırır; sığmazsa sonunu "..." ile kırpar (hiç yer yoksa boş)."""
-    if text_width(text, size) <= max_width:
-        return text
-    low, high = 0, len(text)  # sığan en uzun ön ek (0: "..." bile sığmayabilir)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if text_width(text[:middle].rstrip() + "...", size) <= max_width:
-            low = middle
-        else:
-            high = middle - 1
-    return text[:low].rstrip() + "..." if low else ""
+PREVIEW_WIDTH = 1280  # açılıştaki pencere genişliği; büyütülürse tam çözünürlük görünür
 
 
 def open_camera():
@@ -199,364 +166,46 @@ class LowLightMeter:
         return self.factor
 
 
-def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
-    """Sol üstte yarı saydam durum kapsülü. Yazılar yalnızca ASCII (cv2.putText sınırı)."""
-    orb_mode = control.orb_mode  # ORB_PASS'te aydınlatma kilidi geçerli değildir
-    locked = control.locked and not orb_mode
-    status, dot = ("LOCKED", LOCKED_DOT) if locked else ("ACTIVE", ACTIVE_DOT)
-    status += (" | ORB PASS (PORTAL)" if "PORTAL" in control.orb_status else " | ORB PASS (TORNADO)" if "TORNADO" in control.orb_status else " | ORB PASS (CRYSTALS)" if "CRYSTALS" in control.orb_status else " | ORB PASS") if orb_mode else (" | LIGHTING (LANTERN)" if control.lantern else " | LIGHTING")
-    region = control.selected
-    name = resolve_mode(control, region).name
-    level = round((region.brightness if region else control.dimmer) * 100)
-    if region:
-        name = f"#{region.id} {name}"
-    title = f"{status}   {name} | {level}%"
-    rate = f"{fps:.0f} FPS"
-    regions = len(control.regions)
-    badges = ((control.orb_status, control.orb_status.startswith("ORB PASS:")),
-              (f"Regions: {regions}", regions > 0), ("VCAM: ON", vcam_on),
-              (audio_text, bool(audio_text)))
-    badge = "   ".join(text for text, shown in badges if shown)
-    x, y, radius = px(16), px(16), px(14)
-    max_width = max(frame.shape[1] - 2 * x, 2 * radius + 2)
-    # Dar karede önce rozetler, sonra başlık kırpılır; yazılar kapsülün dışına çıkmaz.
-    room = max_width - px(34) - px(16)
-    rate = fit_text(rate, 0.45, room)
-    rate_w = text_width(rate, 0.45)
-    title = fit_text(title, 0.6, room - px(24) - rate_w)
-    title_w = text_width(title, 0.6)
-    badge = fit_text(badge, 0.4, room - title_w - px(24) - rate_w - px(16))
-    badge_w = px(16) + text_width(badge, 0.4) if badge else 0
-    width = px(34) + title_w + px(24) + rate_w + badge_w + px(16)
-    height = px(38)
-    hint = fit_text(ORB_HINT if orb_mode else HINT, 0.45, max_width - px(32))
-    if not locked:
-        width = max(width, text_width(hint, 0.45) + px(32))
-        height = px(62)
-
-    # Tüm rozetler açıkken ya da dar karede kapsül sağ kenardan taşmasın (dilim ve köşeler bozulmasın).
-    width = max(min(width, max_width), 2 * radius + 2)
-    height = max(min(height, frame.shape[0] - y), 2 * radius + 2)
-    area = frame[y:y + height, x:x + width]
-    panel = area.copy()
-    cv2.rectangle(panel, (radius, 0), (width - radius - 1, height - 1), PANEL, -1)
-    cv2.rectangle(panel, (0, radius), (width - 1, height - radius - 1), PANEL, -1)
-    for center in ((radius, radius), (width - radius - 1, radius),
-                   (radius, height - radius - 1), (width - radius - 1, height - radius - 1)):
-        cv2.circle(panel, center, radius, PANEL, -1, cv2.LINE_AA)
-    cv2.addWeighted(panel, PANEL_ALPHA, area, 1.0 - PANEL_ALPHA, 0.0, dst=area)
-
-    cv2.circle(frame, (x + px(18), y + px(19)), px(6), dot, -1, cv2.LINE_AA)
-    put_text(frame, title, (x + px(34), y + px(25)), 0.6, (240, 240, 240))
-    rate_x = x + px(34) + title_w + px(24)
-    put_text(frame, rate, (rate_x, y + px(25)), 0.45, (160, 160, 160))
-    if badge:
-        put_text(frame, badge, (rate_x + rate_w + px(16), y + px(25)), 0.4, (130, 150, 130))
-    if not locked and height >= px(62):
-        put_text(frame, hint, (x + px(16), y + px(50)), 0.45, (190, 190, 190))
+def fit_window(shape, width=None):
+    """Önizleme penceresini görüntünün en-boy oranına getirir (şerit açılıp kapanınca esnemesin)."""
+    width = width or cv2.getWindowImageRect(WINDOW)[2]
+    if width > 0:
+        cv2.resizeWindow(WINDOW, width, round(width * shape[0] / shape[1]))
 
 
-def draw_framing(frame, rect, progress):
-    """Seçilmekte olan bölge: kesikli kenar, dolum halkası. Yalnızca önizlemeye çizilir."""
-    x1, y1, x2, y2 = rect
-    color = (90, 220, 255)
-    for x in range(x1, x2, px(24)):
-        for y in (y1, y2):
-            cv2.line(frame, (x, y), (min(x + px(12), x2), y), color, px(1), cv2.LINE_AA)
-    for y in range(y1, y2, px(24)):
-        for x in (x1, x2):
-            cv2.line(frame, (x, y), (x, min(y + px(12), y2)), color, px(1), cv2.LINE_AA)
-    length = min(px(28), (x2 - x1) // 2, (y2 - y1) // 2)
-    for x, dx in ((x1, length), (x2, -length)):
-        for y, dy in ((y1, length), (y2, -length)):
-            cv2.line(frame, (x, y), (x + dx, y), color, px(3), cv2.LINE_AA)
-            cv2.line(frame, (x, y), (x, y + dy), color, px(3), cv2.LINE_AA)
-    center = ((x1 + x2) // 2, (y1 + y2) // 2)
-    cv2.circle(frame, center, px(24), (70, 70, 70), px(3), cv2.LINE_AA)
-    cv2.ellipse(frame, center, (px(24), px(24)), -90, 0, 360 * progress, color, px(4), cv2.LINE_AA)
-    text_y = y1 - px(10) if y1 > px(30) else y2 + px(22)
-    put_text(frame, f"Framing ROI... {round(progress * 100)}%", (x1, text_y), 0.55, color)
+class HelpWindow:
+    """K/? ile açılan, taşınıp boyutlandırılabilen ayrı yardım penceresi."""
 
+    def __init__(self):
+        self.is_open = False
+        self._size = (520, 560)  # son boyut; yeniden açılınca korunur
+        self._drawn = None  # penceredeki görüntünün (mod, genişlik, yükseklik) bilgisi
 
-def draw_regions(frame, regions, selected_idx, editing_id=None):
-    """Bölge çerçeveleri; seçili olan vurgulu, düzenleme odağındaki parlak ve EDITING etiketli.
+    def _sync(self):
+        """Kullanıcı pencereyi X ile kapattıysa durumu günceller."""
+        if self.is_open and cv2.getWindowProperty(HELP_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            self.is_open = False
+        return self.is_open
 
-    Yalnızca önizlemeye çizilir.
-    """
-    for idx, region in enumerate(regions):
-        x1, y1, x2, y2 = region.bbox
-        chosen = idx == selected_idx
-        editing = region.id == editing_id
-        color = (255, 255, 255) if editing else SELECTED if chosen else (150, 200, 150)
-        if not region.enabled:
-            color = (200, 200, 200) if editing else (110, 110, 110)  # kapalı bölge: soluk gri
-        if editing:
-            cv2.rectangle(frame, (x1 - px(3), y1 - px(3)), (x2 + px(3), y2 + px(3)), SELECTED,
-                          px(2), cv2.LINE_AA)
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, px(5 if editing else 3 if chosen else 1),
-                      cv2.LINE_AA)
-        label = (f"#{region.id} EDITING" if editing
-                 else f"#{region.id} [SELECTED]" if chosen else f"#{region.id}")
-        if not region.enabled:
-            label = f"#{region.id} OFF"
-        for tone, thickness in (((0, 0, 0), 3), (color, 1)):  # koyu gölge: parlak zeminde okunur
-            put_text(frame, label, (x1 + px(8), y1 + px(20)), 0.5, tone, thickness)
+    def toggle(self, orb_mode):
+        if self._sync():
+            self.is_open = False
+            cv2.destroyWindow(HELP_WINDOW)
+            return
+        cv2.namedWindow(HELP_WINDOW, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(HELP_WINDOW, *self._size)
+        self.is_open, self._drawn = True, None
+        self.update(orb_mode)
 
-
-def draw_hover(frame, point, progress, leaving=False):
-    """İşaret ucunda bölge odağı dolum halkası; leaving: boşlukta, odaktan çıkış. Yalnızca önizleme."""
-    center = (int(point[0]), int(point[1]))
-    size = (px(16), px(16))
-    color = (90, 140, 255) if leaving else SELECTED
-    cv2.circle(frame, center, px(16), (70, 70, 70), px(3), cv2.LINE_AA)
-    cv2.ellipse(frame, center, size, -90, 0, 360 * progress, color, px(3), cv2.LINE_AA)
-    if leaving:
-        put_text(frame, "EXIT EDIT", (center[0] + px(24), center[1] + px(5)), 0.45, color)
-
-
-def draw_region_toolbar(frame, control):
-    """Düzenleme odağındaki bölgenin çubuğu. Yalnızca önizlemeye çizilir (yayına/H moduna sızmaz)."""
-    region = control.editing
-    if region is None or not control.toolbar_rects:
-        return
-    regionbar.draw(frame, region, control.toolbar_rects, control.toolbar_hover,
-                   control.toolbar_progress, control.toolbar_fired)
-
-
-def draw_notice(frame, text):
-    """Üst ortada kısa bildirim (UNDO gibi). Yalnızca önizlemeye çizilir."""
-    width = text_width(text, 0.8)
-    x = (frame.shape[1] - width) // 2
-    for tone, thickness in (((0, 0, 0), 4), ((255, 255, 255), 1)):
-        put_text(frame, text, (x, px(60)), 0.8, tone, thickness)
-
-
-def draw_hold(frame, point, progress, label, color=(90, 220, 255)):
-    """OK, çift zafer ve CLEAR ALL komutlarının tutma halkası. Yalnızca önizlemeye çizilir."""
-    center = (int(point[0]), int(point[1]))
-    cv2.circle(frame, center, px(26), (70, 70, 70), px(4), cv2.LINE_AA)
-    cv2.ellipse(frame, center, (px(26), px(26)), -90, 0, 360 * progress, color, px(4), cv2.LINE_AA)
-    width = text_width(label, 0.55)
-    for tone, thickness in (((0, 0, 0), 3), (color, 1)):
-        put_text(frame, label, (center[0] - width // 2, center[1] + px(52)), 0.55, tone, thickness)
-
-
-def draw_orb_speed(frame, hand, threshold):
-    """Debug (D): topu tutan elin yanında anlık hız (px/s); eşik aşılınca yeşil, top fırlar."""
-    speed = (hand.velocity[0] ** 2 + hand.velocity[1] ** 2) ** 0.5
-    color = (90, 235, 90) if speed >= threshold else (235, 235, 235)
-    x, y = hand.center
-    origin = (int(x) + px(34), int(y) - px(34))
-    put_text(frame, f"{speed:.0f} px/s", origin, 0.5, color, 1)
-    put_text(frame, f"throw >= {threshold:.0f}", (origin[0], origin[1] + px(18)), 0.4, (170, 170, 170))
-
-
-def draw_color_wheel(frame, control):
-    """Yarı saydam renk tekeri, hedef halkası ve RGB değeri. Yalnızca önizlemeye çizilir."""
-    radius = config.WHEEL_RADIUS
-    cx, cy = (int(round(v)) for v in control.wheel_center)
-    wheel, mask = colorwheel.wheel_image(radius)
-    height, width = frame.shape[:2]
-    left, top = max(cx - radius, 0), max(cy - radius, 0)
-    right, bottom = min(cx + radius + 1, width), min(cy + radius + 1, height)
-    if right <= left or bottom <= top:
-        return
-    part = (slice(top - cy + radius, bottom - cy + radius),
-            slice(left - cx + radius, right - cx + radius))
-    area = frame[top:bottom, left:right]
-    blended = cv2.addWeighted(wheel[part], config.WHEEL_ALPHA, area, 1.0 - config.WHEEL_ALPHA, 0.0)
-    cv2.copyTo(blended, mask[part], area)
-    cv2.circle(frame, (cx, cy), radius, (235, 235, 235), px(1), cv2.LINE_AA)
-
-    rgb = (control.selected or control).custom_rgb
-    if rgb is None or control.wheel_pick is None:
-        return
-    dx, dy = control.wheel_pick
-    target = (cx + int(round(dx)), cy + int(round(dy)))
-    cv2.circle(frame, target, px(9), (0, 0, 0), px(3), cv2.LINE_AA)
-    cv2.circle(frame, target, px(9), (255, 255, 255), px(1), cv2.LINE_AA)
-    text = "RGB({}, {}, {})".format(*rgb)
-    label_w = text_width(text, 0.55)
-    x = min(max(cx - (label_w + px(22)) // 2, px(6)), width - label_w - px(30))
-    y = cy + radius + px(26) if cy + radius + px(36) < height else cy - radius - px(14)
-    cv2.rectangle(frame, (x - px(6), y - px(18)), (x + label_w + px(28), y + px(8)), PANEL, -1)
-    cv2.rectangle(frame, (x, y - px(12)), (x + px(14), y + px(2)), rgb[::-1], -1)
-    put_text(frame, text, (x + px(22), y), 0.55, (240, 240, 240))
-
-
-POSE_LABELS = {
-    Gesture.TOGETHER: "TOGETHER", Gesture.DIMMER: "INDEX", Gesture.FIST: "FIST",
-    Gesture.OPEN: "OPEN", Gesture.SHAKA: "SHAKA", Gesture.VICTORY: "VICTORY",
-    Gesture.OK_SIGN: "OK_SIGN", Gesture.THREE: "THREE",
-}
-
-
-def pose_name(hand):
-    """Elin anlık pozunun adı (etiket ve debug için); FIVE_SPLAYED ve PINCH poz değil durum bayrağıdır."""
-    if hand.is_ok_sign:
-        return "OK_SIGN"  # OK halkası da kıskaç sayılır; daha özel olan yazılır
-    if hand.is_pinching:
-        return "PINCH"
-    if hand.is_five_splayed:
-        return "FIVE_SPLAYED"
-    return POSE_LABELS.get(hand.pose, "-")
-
-
-def draw_pose_label(frame, hand):
-    """Bileğin yanına elin anlık pozu, büyük ve okunaklı. Açık ellerde parmak aralığı da yazılır."""
-    label = pose_name(hand)
-    if label in ("TOGETHER", "OPEN"):
-        label += f" {hand.finger_gap:.2f}"
-    scale = config.POSE_LABEL_SCALE
-    height, width = frame.shape[:2]
-    wrist_x, wrist_y = (int(v) for v in hand.points[0])
-    x = min(max(wrist_x + px(14), px(4)), width - text_width(label, scale) - px(4))
-    y = min(max(wrist_y + px(10), px(24)), height - px(8))
-    for tone, thickness in (((0, 0, 0), 4), ((255, 255, 255), 2)):
-        put_text(frame, label, (x, y), scale, tone, thickness)
-
-
-def _debug_lines(hand):
-    """Eşik göstergesi satırları: (yazı, eşiği geçti mi). Değerler config eşikleriyle kıyaslanır."""
-    speed = (hand.velocity[0] ** 2 + hand.velocity[1] ** 2) ** 0.5
-    names = ("idx", "mid", "rng", "pnk")
-    lines = [(f"hand {hand.hand_id if hand.hand_id is not None else '-'} {hand.handedness or '?'}"
-              f"  {pose_name(hand)}", True)]
-    for name, value in zip(names, hand.reach):
-        lines.append((f"{name} reach {value:5.2f}  open>{config.FINGER_OPEN_MARGIN:.2f}"
-                      f" close<{config.FINGER_CLOSE_MARGIN:.2f}", value > config.FINGER_OPEN_MARGIN))
-    lines.append((f"thumb splay {hand.thumb_splay:4.2f}  5-open>{config.FIVE_THUMB_SPLAY_MIN:.2f}",
-                  hand.thumb_splay > config.FIVE_THUMB_SPLAY_MIN))
-    lines.append((f"pinch {hand.pinch_ratio:4.2f}  ok<{config.OK_SIGN_MAX_PINCH:.2f}"
-                  f"  pinch<{config.PINCH_SELECT_THRESHOLD:.2f}", hand.pinch_ratio < config.OK_SIGN_MAX_PINCH))
-    lines.append((f"speed {speed:5.0f} px/s  throw>{config.ORB_THROW_SPEED_THRESHOLD:.0f}",
-                  speed >= config.ORB_THROW_SPEED_THRESHOLD))
-    return lines
-
-
-def draw_debug_block(frame, hand):
-    """Debug (D): sağ alt köşede ilk elin canlı eşik değerleri; eşiği geçenler yeşil."""
-    lines = _debug_lines(hand)
-    scale, gap = 0.45, px(18)
-    width = max(text_width(text, scale) for text, _ in lines) + px(20)
-    height = gap * len(lines) + px(14)
-    frame_h, frame_w = frame.shape[:2]
-    x, y = frame_w - width - px(12), frame_h - height - px(12)
-    area = frame[y:y + height, x:x + width]
-    cv2.addWeighted(area, 0.35, np.zeros_like(area), 0.65, 0.0, area)
-    for index, (text, passed) in enumerate(lines):
-        color = (120, 235, 120) if passed else (210, 210, 210)
-        put_text(frame, text, (x + px(10), y + px(18) + index * gap), scale, color)
-
-
-def help_lines(orb_mode):
-    """Yardım panelinin satırları: yalnızca aktif modun el hareketleri ve klavye kısayolları."""
-    if orb_mode:
-        return ("ORB PASS - HAND GESTURES", [
-            "Open palm 0.3s: orb appears in hand",
-            "Swipe fast toward other hand: throw",
-            "Other hand open near orb: catch",
-            "Fist: grip orb (hold it)",
-            "5 fingers wide 0.8s: PORTAL form",
-            "Fist 0.25s in portal: back to orb",
-            "VICTORY 0.35s while holding: CRYSTAL SWARM",
-            "Swarm: move hand to steer, swipe to fling",
-            "FIST 0.35s in swarm: gather back to orb",
-            "FIVE wide 0.35s in swarm: CRYSTAL TORNADO",
-            "VICTORY 0.35s in tornado: fling out",
-            "FIST 0.35s in tornado: gather to orb",
-            "C in swarm/tornado: prism theme",
-            "THREE fingers 0.75s: switch to LIGHTING",
-        ], "KEYS", [
-            "C: orb color   L: grip toggle   X: clear orb",
-            "M: audio light   A: style   S: source SYS/MIC",
-            "T: switch mode   V: virtual cam   B: record hands",
-            "D: debug/skeleton   H: hide HUD   K/?: help   ESC: quit",
-        ])
-    return ("LIGHTING - HAND GESTURES", [
-        "Open palm: spot light follows hand",
-        "INDEX hold 0.6s on region: edit it (power / X buttons)",
-        "Pinch x2 (two hands): draw a region",
-        "Open + INDEX: color wheel   INDEX + thumb: dimmer",
-        "VICTORY 0.35s: next mode   VICTORY x2: sync",
-        "OK 0.7s: delete region   SHAKA: lock",
-        "FIST 2s: lantern   Butterfly (2 hands): butterflies",
-        "THREE fingers 0.75s: switch to ORB PASS",
-    ], "KEYS", [
-        "Tab/1-9: select region   Z: delete   R: clear all   U: undo",
-        "M: audio light   A: style   S: source SYS/MIC",
-        "O: lights off   L: lock   T: switch mode   V: virtual cam",
-        "B: record hands   D: debug   H: hide HUD   K/?: help   ESC: quit",
-    ])
-
-
-def draw_help(frame, orb_mode):
-    """Yarı saydam yardım paneli. Yalnızca önizlemeye çizilir; sanal kameraya gönderilen kare bundan önce kopyalanır."""
-    title, gestures, keys_title, keys = help_lines(orb_mode)
-    rows = [(title, 0.65, (255, 255, 255))] + [(t, 0.5, (235, 235, 235)) for t in gestures]
-    rows += [(keys_title, 0.55, (120, 220, 255))] + [(t, 0.45, (200, 200, 200)) for t in keys]
-    frame_h, frame_w = frame.shape[:2]
-    max_w, max_h = frame_w - 2 * px(8), frame_h - 2 * px(8)
-    width = max(text_width(t, size) for t, size, _ in rows) + px(40)
-    height = px(26) * len(rows) + px(24)
-    # Panel kareye sığmıyorsa yazı, satır aralığı ve boşluklar birlikte küçülür.
-    k = min(1.0, max_w / width, max_h / height)
-    gap = int(px(26) * k)
-    if gap < 1:
-        return
-    pad, top = int(px(20) * k), int(px(28) * k)
-    width, height = min(int(width * k), max_w), min(gap * len(rows) + int(px(24) * k), max_h)
-    x, y = (frame_w - width) // 2, (frame_h - height) // 2
-    area = frame[y:y + height, x:x + width]
-    cv2.addWeighted(area, 1.0 - config.HELP_ALPHA, np.zeros_like(area), config.HELP_ALPHA, 0.0, area)
-    cv2.rectangle(frame, (x, y), (x + width, y + height), (120, 120, 120), 1, cv2.LINE_AA)
-    for index, (text, size, color) in enumerate(rows):
-        put_text(frame, fit_text(text, size * k, width - 2 * pad),
-                 (x + pad, y + top + index * gap), size * k, color)
-
-
-def audio_hud_text(audio, mapper):
-    """HUD rozeti: ses tepkili mod açıkken stil veya mikrofon uyarısı."""
-    status = audio.status
-    if status == "nomic":
-        return "NO MIC"
-    if status == "off":
-        return ""
-    return f"AUDIO {audio.source}: {mapper.style_name}" if status == "ok" else f"AUDIO {audio.source} ..."
-
-
-def draw_audio_debug(frame, audio):
-    """Debug (D): aktif ses aygıtı adı ve ham RMS tek satırda (yalnızca önizleme)."""
-    name = (audio.device_name or "-").encode("ascii", "replace").decode()
-    text = f"audio {audio.source}: {name[:40]}  RMS {audio.rms:.4f}"
-    if audio.note:
-        text += "  (fallback MIC)"
-    put_text(frame, text, (px(16), frame.shape[0] - px(100)), 0.45, (120, 235, 120))
-
-
-def draw_audio_meter(frame, state):
-    """Sol altta Level/Bass/Mid/Treble çubukları (yalnızca önizleme; sanal kameraya gitmez)."""
-    height = frame.shape[0]
-    bar_w, bar_h, gap = px(14), px(60), px(8)
-    x0, y0 = px(16), height - px(16) - bar_h - px(16)
-    values = (state.level, state.bass, state.mid, state.treble)
-    names = ("L", "B", "M", "T")
-    for i, (value, name) in enumerate(zip(values, names)):
-        x = x0 + i * (bar_w + gap)
-        cv2.rectangle(frame, (x, y0), (x + bar_w, y0 + bar_h), (70, 70, 70), 1)
-        top = y0 + bar_h - int(bar_h * min(max(value, 0.0), 1.0))
-        cv2.rectangle(frame, (x + 1, top), (x + bar_w - 1, y0 + bar_h - 1),
-                      (80, 80, 255) if state.beat and i == 1 else (120, 235, 120), -1)
-        put_text(frame, name, (x + px(2), y0 + bar_h + px(14)), 0.4, (200, 200, 200))
-
-
-def draw_rec(frame, seconds_left):
-    """Kayıt göstergesi (yalnızca önizleme): kırmızı nokta ve kalan süre."""
-    height, width = frame.shape[:2]
-    label = f"REC {seconds_left:4.1f}s"
-    x = width - text_width(label, 0.6) - px(36)
-    cv2.circle(frame, (x - px(14), px(28)), px(7), (40, 40, 255), -1, cv2.LINE_AA)
-    put_text(frame, label, (x, px(34)), 0.6, (240, 240, 255), 2)
+    def update(self, orb_mode):
+        """Her karede çağrılır; yalnızca mod veya pencere boyutu değiştiyse yeniden çizer."""
+        if not self._sync():
+            return
+        width, height = cv2.getWindowImageRect(HELP_WINDOW)[2:]
+        if width < 1 or height < 1 or (orb_mode, width, height) == self._drawn:
+            return  # simge durumunda ya da değişiklik yok
+        self._size, self._drawn = (width, height), (orb_mode, width, height)
+        cv2.imshow(HELP_WINDOW, render_help_window(orb_mode, self._size))
 
 
 def set_orb_mode(orb, tracker, machine, enabled):
@@ -567,15 +216,19 @@ def set_orb_mode(orb, tracker, machine, enabled):
 
 
 def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mask=None,
-                 low_light=0.0, audio_mod=None, audio_state=None):
+                 low_light=0.0, audio_mod=None, audio_state=None, back_aura=None):
     """Efekt fiziğini ilerletir, kareyi aydınlatır ve efektleri çizer; temiz (HUD'suz) kareyi döndürür.
 
+    Katman sırası: aydınlatılmış arka plan, kişi arkası katman, kişi, kelebekler ve top.
     Top önce güncellenir: çevre ışığı ve topun kendisi aynı karede aynı konumdadır.
     """
     butterflies.update(dt, control)
     orb.update(dt, control, hands, (frame.shape[1], frame.shape[0]))
     control.orb_status = orb.status
     output = engine.apply(frame, control, person_mask, low_light, orb.light_source, audio_mod)
+    if back_aura is not None:
+        back_aura.update(dt, control, person_mask, audio_state)
+        back_aura.draw(output, person_mask)
     butterflies.draw(output)
     orb.draw(output, audio_state)
     return output
@@ -615,9 +268,10 @@ def main(argv=None):
     segmenter = AsyncPersonSegmenter() if config.SEGMENTATION_ASYNC else PersonSegmenter()
     recorder = LandmarkRecorder()
     tracker.recorder = recorder
-    show_help = False
+    help_window = HelpWindow()
     audio = AudioReactiveAnalyzer()
     audio_map = AudioLightMapper()
+    audio_wave = AudioWaveVisualizer()
     audio_on = False
     audio_dt_mark = time.perf_counter()
     engine = VirtualLightingEngine()
@@ -630,11 +284,12 @@ def main(argv=None):
     fps = 0.0
     was_locked = None
     region_count = 0
-    window_ready = False
+    window_shape = None  # pencerenin ayarlandığı görüntü boyutu; None: pencere yok
     reader = FrameReader(camera)
     meter = LowLightMeter()
     butterflies = ButterflyParticleSystem()
     orb = LightOrbSystem()
+    back_aura = BackAuraSystem()
     low_light_on = False
     set_orb_mode(orb, tracker, machine, args.orb)
     previous = last_effect = time.perf_counter()
@@ -691,7 +346,7 @@ def main(argv=None):
             effect_now = time.perf_counter()
             effect_dt, last_effect = effect_now - last_effect, effect_now
             output = render_scene(engine, orb, butterflies, frame, control, hands, effect_dt,
-                                  person_mask, low_light, audio_mod, audio_state)
+                                  person_mask, low_light, audio_mod, audio_state, back_aura)
 
             # Yayına iskelet, seçim çerçevesi ve HUD çizilmeden önceki temiz kare gider.
             if vcam.active:
@@ -742,7 +397,7 @@ def main(argv=None):
             if control.three_point:
                 draw_hold(output, control.three_point, control.three_progress, "SWITCH MODE")
             # Etiketler tekerlekten sonra çizilir, yoksa bitişik elinki altında kalır.
-            if show_skeleton or show_help:
+            if show_skeleton:
                 for hand in hands:
                     draw_pose_label(output, hand)
             if show_skeleton and hands:
@@ -753,22 +408,31 @@ def main(argv=None):
                 holder = next((h for h in hands if h.hand_id == orb.holder), None)
                 if holder is not None:
                     draw_orb_speed(output, holder, config.ORB_THROW_SPEED_THRESHOLD)
+            if audio_on:
+                audio_wave.update(effect_dt, audio_state)
             if show_hud:
                 draw_hud(output, fps, control, vcam.active,
                          audio_hud_text(audio, audio_map) if audio_on else "")
-                if audio_on and audio_state is not None and audio_state.available:
-                    draw_audio_meter(output, audio_state)  # H ile HUD gizlenince çubuklar da gizlenir
+                if audio_on:
+                    audio_wave.draw(output)  # H ile HUD gizlenince dalga da gizlenir
                 if machine.notice:
                     draw_notice(output, machine.notice)
-            if show_help:
-                draw_help(output, orb.enabled)
             if recorder.active:
                 draw_rec(output, config.RECORD_SECONDS - recorder.elapsed)
-            if not window_ready:
-                window_ready = True
-                cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-                cv2.resizeWindow(WINDOW, *PREVIEW_SIZE)
-            cv2.imshow(WINDOW, output)
+            help_window.update(orb.enabled)
+            preview = output
+            if show_hud:  # kamera karesinin altına, dışına eklenir
+                preview = append_shortcut_bar(output, shortcut_items(
+                    control, audio_on, vcam.active, recorder.active, show_skeleton,
+                    help_window.is_open))
+            if window_shape != preview.shape:
+                if window_shape is None:
+                    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+                    fit_window(preview.shape, PREVIEW_WIDTH)
+                else:
+                    fit_window(preview.shape)
+                window_shape = preview.shape
+            cv2.imshow(WINDOW, preview)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ESC:
@@ -778,7 +442,14 @@ def main(argv=None):
             if key in (ord("h"), ord("H")):
                 show_hud = not show_hud
             if key in (ord("k"), ord("K"), ord("?")):
-                show_help = not show_help
+                help_window.toggle(orb.enabled)
+            if key in (ord("e"), ord("E")):
+                print(f"Kisi arkasi katman: {machine.state.cycle_back_aura()}")
+            if key in (ord("f"), ord("F")):
+                print(f"Arka plan bulanikligi: {machine.state.cycle_bokeh()}")
+            if key in (ord("g"), ord("G")):
+                machine.state.split_rim = not machine.state.split_rim
+                print(f"Cift renkli kenar isigi: {'ACIK' if machine.state.split_rim else 'KAPALI'}")
             if key in (ord("m"), ord("M")):
                 audio_on = not audio_on
                 if audio_on:
@@ -810,6 +481,12 @@ def main(argv=None):
                 elif key in (ord("l"), ord("L")):
                     orb.toggle_grip()
             else:
+                if key in (ord("n"), ord("N")):
+                    machine.cycle_mode()
+                if key in (ord("+"), ord("=")):
+                    machine.adjust_dimmer(0.10)
+                if key in (ord("-"), ord("_")):
+                    machine.adjust_dimmer(-0.10)
                 if key in (ord("o"), ord("O")):
                     machine.toggle_lights()
                 if key in (ord("l"), ord("L")):

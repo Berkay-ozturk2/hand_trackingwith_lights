@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import config
+import hud
 import main
 import recorder as recorder_module
 import regionbar
@@ -207,7 +208,7 @@ def test_closing_stream_callback_is_ignored():
 def record_text(monkeypatch):
     """Çizilen her yazının kutusunu (x1, y1, x2, y2) toplar."""
     boxes = []
-    real = main.put_text
+    real = hud.put_text
 
     def spy(frame, text, origin, size, color, thickness=1):
         assert text.isascii()
@@ -218,7 +219,7 @@ def record_text(monkeypatch):
             boxes.append((x, y - height, x + width, y + base))
         real(frame, text, origin, size, color, thickness)
 
-    monkeypatch.setattr(main, "put_text", spy)
+    monkeypatch.setattr(hud, "put_text", spy)
     return boxes
 
 

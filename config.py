@@ -84,12 +84,15 @@ CUSTOM_DARKEN = 0.55
 CUSTOM_VIGNETTE = 0.40
 CUSTOM_TINT_STRENGTH = 0.60
 CUSTOM_TINT_GAIN = 1.20
+CUSTOM_RIM_HUE_SHIFT = 150 / 360  # karşı kenar tonu: seçilen renkten 150 derece ötesi
 
 
 # Atmosfer modları.
 # background_darken: oda arka planının orta gri parlaklığındaki düşüş (0..1).
 # tint: (B, G, R) kanal çarpanları. vignette: arka planda köşe kararma oranı (0..1).
 # rim: kişi kenar ışığının (B, G, R) rengi.
+# rim_right: çift renkli kenar ışığında (G tuşu) sağ kenarın rengi; sol kenar rim'i kullanır.
+# None: iki kenar da rim rengindedir.
 @dataclass(frozen=True)
 class LightMode:
     name: str  # HUD'da gösterilir, yalnızca ASCII
@@ -97,13 +100,17 @@ class LightMode:
     tint: tuple
     vignette: float
     rim: tuple
+    rim_right: tuple = None
 
 
 MODES = (
     LightMode("Natural Daylight", 0.00, (1.00, 1.00, 1.00), 0.10, (90, 95, 100)),
-    LightMode("Warm Tungsten", 0.35, (0.62, 0.88, 1.12), 0.35, (50, 140, 255)),
-    LightMode("Cinema Night", 0.80, (1.18, 0.98, 0.62), 0.55, (255, 180, 50)),
-    LightMode("Neon Purple", 0.60, (1.22, 0.62, 1.10), 0.45, (255, 60, 220)),
+    LightMode("Warm Tungsten", 0.35, (0.62, 0.88, 1.12), 0.35, (50, 140, 255),
+              (150, 150, 255)),  # sıcak altın + yumuşak mercan
+    LightMode("Cinema Night", 0.80, (1.18, 0.98, 0.62), 0.55, (255, 180, 50),
+              (40, 150, 255)),  # soğuk mavi + sıcak kehribar
+    LightMode("Neon Purple", 0.60, (1.22, 0.62, 1.10), 0.45, (255, 60, 220),
+              (255, 210, 30)),  # neon magenta + elektrik camgöbeği
 )
 LIGHTS_OFF = LightMode("Lights Off", 0.80, (1.00, 0.68, 0.52), 0.65, (200, 130, 70))
 
@@ -129,6 +136,9 @@ KEY_LIGHT_TINT = (0.95, 1.00, 1.06)  # karanlık modlarda hafif sıcak ön ış�
 RIM_STRENGTH = 0.18
 RIM_SIGMA = 1.0 * UI_SCALE  # 1/4 maske pikseli; büyüdükçe kenar ışığı kalınlaşır
 
+# Arka plan bulanıklığı (F tuşu): Gauss sigması, tam kare pikseli. Sıra, tuşun geçiş sırasıdır.
+BACKGROUND_BLUR = {"OFF": 0.0, "SOFT": 12.0 * UI_SCALE, "STRONG": 28.0 * UI_SCALE}
+
 # Kişi segmentasyonu
 SEGMENTATION_MODEL = 1  # manzara modeli
 SEGMENTATION_INTERVAL = 2  # kaç karede bir çalışır; aradaki karelerde son maske kullanılır
@@ -148,6 +158,7 @@ EMA_SPOT_POSITION = 0.35
 EMA_SPOT_INTENSITY = 0.15
 EMA_SPOT_RADIUS = 0.20
 EMA_ROI = 0.20
+EMA_BLUR = 0.15  # arka plan bulanıklığı
 
 # Spot ışığı
 SPOT_RADIUS = 200 * UI_SCALE  # Gaussian sigma, tam kare pikseli
@@ -203,7 +214,7 @@ DIMMER_ENGAGE_WINDOW = 0.5  # saniye
 DIMMER_IDLE_DELTA = 0.06  # oran bu kadardan az oynarsa ...
 DIMMER_IDLE_SECONDS = 1.0  # ... bu süre boyunca dimmer yeniden kilitlenir
 
-# Kelebek efekti (effects.py)
+# Kelebek efekti (effects/butterfly.py)
 BUTTERFLY_RATE_MIN = 8.0  # saniyede üretim; kanat çırpma arttıkça MAX'a çıkar
 BUTTERFLY_RATE_MAX = 14.0
 BUTTERFLY_MAX_COUNT = 45
@@ -312,6 +323,7 @@ SEGMENTATION_ASYNC_INTERVAL = 1  # is parciginda her hazir karede calisir (dongu
 RECORD_SECONDS = 10.0  # B tusu: bu kadar saniyelik landmark akisi kaydedilir (otomatik durur)
 RECORD_DIR = "recordings"
 HELP_ALPHA = 0.72  # yardim panelinin arka plan opakligi
+HELP_MAX_WIDTH = 0.42  # yardim paneli sag kenarda karenin en cok bu oranini kaplar
 POSE_LABEL_SCALE = 0.9  # el yanindaki poz etiketi boyutu
 
 # --- Ses tepkili isik (audio.py, effects.AudioLightMapper) ---
@@ -320,6 +332,9 @@ AUDIO_NOISE_FLOOR = 0.008  # bu RMS altindaki ses sessizlik sayilir (-1..1 olceg
 AUDIO_AGC_SECONDS = 4.0  # otomatik kazanc: son bu kadar saniyenin tepe degerine gore normalize
 AUDIO_AGC_MIN_RANGE = 0.02  # tepe bundan kucukse bolen bu olur (sessizlik buyutulmez)
 AUDIO_BANDS = ((20, 200), (200, 2000), (2000, 8000))  # Bas, Mid, Tiz (Hz)
+AUDIO_SPECTRUM_BANDS = 16  # AudioState.spectrum: logaritmik bant sayisi
+AUDIO_SPECTRUM_RANGE = (20, 8000)  # Hz
+AUDIO_SPECTRUM_SHARE = 0.35  # bir bandin AGC boleni en az, en guclu bandin tepesinin bu kadari (sekil korunur)
 AUDIO_ATTACK = 0.65  # yumusatma: yukselirken hizli (blok basina, 1024 ornek @44.1 kHz)
 AUDIO_RELEASE = 0.15  # yumusatma: dusurken yavas
 AUDIO_BEAT_RATIO = 1.45  # bas, son AUDIO_BEAT_HISTORY ortalamasinin bu kati asarsa vurus
@@ -421,3 +436,33 @@ ORB_VORTEX_BRIDGE_R_MID = 110 * UI_SCALE  # köprü ortasındaki en geniş yarı
 ORB_VORTEX_BRIDGE_TAU = 0.12  # köprü katsayısı EMA süresi (sn)
 ORB_VORTEX_WAVE_SECONDS = 0.35  # bas vuruşu parlama dalgasının tabandan tepeye yükselme süresi
 ORB_VORTEX_WAVE_GAIN = 1.2  # dalga tepe parlaklık artışı
+
+# Kişi arkası ses katmanı (effects/back_aura.py, E tuşu). Boylar tam kare pikselidir.
+BACK_AURA_MODES = ("OFF", "AURA", "SPECTRUM")  # sıra, tuşun geçiş sırasıdır
+BACK_AURA_DEFAULT_COLOR = (255, 190, 110)  # (B, G, R) yumuşak buz mavisi; tema rengi yoksa
+BACK_AURA_FADE_TAU = 0.25  # açılma/sönme ve renk geçişi süresi, sn
+BACK_AURA_FOLLOW_TAU = 0.20  # kişinin kütle merkezini izleme süresi, sn
+BACK_AURA_AUDIO_TAU = 0.05  # bant değerlerinin ek yumuşatması, sn
+BACK_AURA_MIN_AREA = 0.01  # maskenin en az bu oranı doluysa kişi var sayılır
+BACK_AURA_IDLE = 0.40  # sessizlikte halenin gücü (0..1)
+BACK_AURA_BREATH_SECONDS = 4.5  # nefes döngüsü
+BACK_AURA_INNER_SIGMA = 10 * UI_SCALE  # iç katman (tiz)
+BACK_AURA_MID_SIGMA = 32 * UI_SCALE  # orta katman (mid)
+BACK_AURA_OUTER_SIGMA = 70 * UI_SCALE  # dış katman (bas)
+BACK_AURA_BASS_SPREAD = 0.6  # bas 1.0 iken dış katmanın genişleme oranı
+BACK_AURA_MID_HUE = 0.12  # mid 1.0 iken orta katmanın ton kayması (tam tur = 1)
+BACK_AURA_RING_SECONDS = 0.8  # bas halkasının ömrü
+BACK_AURA_RING_SPEED = 620 * UI_SCALE  # halkanın yayılma hızı, piksel/sn
+BACK_AURA_BAR_LENGTH = 150 * UI_SCALE  # en uzun spektrum çubuğu
+BACK_AURA_ARC_DEGREES = 125  # yayın tepeden her iki yana açısı
+BACK_AURA_BAR_HUE = 0.14  # bastan tize çubuk ton kayması
+
+# Neon ses dalgası (effects/audio_wave.py): önizlemenin sol altında, M ile ses açıkken.
+AUDIO_WAVE_SIZE = (260 * UI_SCALE, 88 * UI_SCALE)  # kutu genişliği ve yüksekliği, piksel
+AUDIO_WAVE_MARGIN = 12 * UI_SCALE  # karenin sol ve alt kenarına uzaklık
+AUDIO_WAVE_SHADE = 0.80  # arkadaki koyu gölgenin ortadaki gücü (0..1)
+AUDIO_WAVE_GLOW_SIGMA = 3.5 * UI_SCALE  # neon halenin yumuşaklığı
+AUDIO_WAVE_RISE_TAU = 0.04  # dalganın yükselme süresi, sn
+AUDIO_WAVE_FALL_TAU = 0.18  # alçalma süresi
+AUDIO_WAVE_FLASH_TAU = 0.16  # vuruş parlamasının sönme süresi
+AUDIO_WAVE_BREATH_SECONDS = 4.0  # sessizlikteki çizginin nefes döngüsü
