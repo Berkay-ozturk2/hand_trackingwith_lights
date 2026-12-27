@@ -25,6 +25,9 @@ recordings/*
 presets/*.json
 presets/*.tmp
 
+# İndirilen ikili MediaPipe / ONNX modelleri (download_models.py ile indirilir)
+models/
+
 # Başlatıcının tercihleri ve kayıtları
 launcher_prefs.json
 kamera_baslatici.log

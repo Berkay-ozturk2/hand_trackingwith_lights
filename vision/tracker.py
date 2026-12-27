@@ -1,33 +1,37 @@
-"""MediaPipe Hands sarmalayıcısı ve düşük ışık algılama ön-işlemesi."""
+"""El algılama sarmalayıcısı (soyut arka uçlar + düşük ışık algılama ön-işlemesi)."""
+
+from __future__ import annotations
 
 import time
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
 import config
 from gestures.classify import hands_from_landmarks
+from vision.backends import (
+    HAND_CONNECTIONS,
+    HandDetectorBackend,
+    LegacyHandsBackend,
+    create_hand_backend,
+)
 from vision.filters import HandTrackBook
 
 _LOW_LIGHT_STEPS = 10  # gamma tabloları faktörün 0.1'lik adımları için önceden hesaplanır
 
 
-def _make_hands(tracking_confidence, max_hands):
-    return mp.solutions.hands.Hands(
-        static_image_mode=False,
-        max_num_hands=max_hands,
-        model_complexity=config.HAND_MODEL_COMPLEXITY,
-        min_detection_confidence=config.MIN_DETECTION_CONFIDENCE,
-        min_tracking_confidence=tracking_confidence,
-    )
+def _make_hands(tracking_confidence: float, max_hands: int) -> HandDetectorBackend:
+    """Geriye uyumluluk yardımcısı: seçili arka uçtan el algılayıcı üretir."""
+    return create_hand_backend(tracking_confidence=tracking_confidence, max_hands=max_hands)
 
 
 class HandTracker:
-    """Karedeki elleri MediaPipe Hands ile algılar, düşük ışıkta güçlendirir ve takip eder."""
+    """Karedeki elleri seçili arka uçla (legacy/tasks) algılar, düşük ışıkta güçlendirir ve takip eder."""
 
-    def __init__(self):
-        self._hands = {}  # (loş model mi, geniş mi) -> Hands; ilk gerektiğinde kurulur
+    def __init__(self, backend: str | None = None, model_path: str | None = None) -> None:
+        self._backend_name = backend
+        self._model_path = model_path
+        self._hands: dict[tuple[bool, bool], HandDetectorBackend] = {}  # (loş model mi, geniş mi) -> arka uç
         self._use_dim = False
         # Ana döngü her kare günceller; algılama iş parçacığı okur (atamalar atomiktir).
         self.low_light_factor = 0.0
@@ -43,16 +47,12 @@ class HandTracker:
         )
 
     @staticmethod
-    def _gamma_lut(gamma):
+    def _gamma_lut(gamma: float) -> np.ndarray:
         levels = np.arange(256, dtype=np.float32) / 255.0
         return np.round(np.power(levels, gamma) * 255.0).astype(np.uint8)
 
-    def enhance(self, small_bgr, factor):
-        """Yalnızca algılama kopyası: gamma LUT, gürültü bastırma, LAB L kanalında hafif CLAHE.
-
-        Gamma ve CLAHE sensör gürültüsünü de büyüttüğü için önce hafif bulanıklaştırılır;
-        CLAHE sonucu özgün L ile karıştırılır ("hafif"). Yeni dizi döndürür.
-        """
+    def enhance(self, small_bgr: np.ndarray, factor: float) -> np.ndarray:
+        """Yalnızca algılama kopyası: gamma LUT, gürültü bastırma, LAB L kanalında hafif CLAHE."""
         step = min(_LOW_LIGHT_STEPS, max(1, round(factor * _LOW_LIGHT_STEPS)))
         lifted = cv2.LUT(small_bgr, self._gamma_luts[step])
         if factor >= config.LOW_LIGHT_OFF:
@@ -64,7 +64,7 @@ class HandTracker:
         lab[:, :, 0] = cv2.addWeighted(self._clahe.apply(lightness), mix, lightness, 1.0 - mix, 0.0)
         return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
-    def _model(self, factor):
+    def _model(self, factor: float) -> HandDetectorBackend:
         """Karanlıkta takip güven eşiği gevşek model; geçişte titremesin diye histerezis var."""
         if factor > config.LOW_LIGHT_ON:
             self._use_dim = True
@@ -75,12 +75,16 @@ class HandTracker:
         if key not in self._hands:
             confidence = (config.LOW_LIGHT_TRACKING_CONFIDENCE if self._use_dim
                           else config.MIN_TRACKING_CONFIDENCE)
-            self._hands[key] = _make_hands(
-                confidence, config.ORB_MAX_HANDS if wide else config.MAX_NUM_HANDS
+            max_hands = config.ORB_MAX_HANDS if wide else config.MAX_NUM_HANDS
+            self._hands[key] = create_hand_backend(
+                self._backend_name,
+                tracking_confidence=confidence,
+                max_hands=max_hands,
+                model_path=self._model_path,
             )
         return self._hands[key]
 
-    def process(self, frame_bgr):
+    def process(self, frame_bgr: np.ndarray):
         """BGR karedeki elleri HandState listesi olarak döndürür (yoksa boş).
 
         Algılama küçültülmüş kopyada yapılır; noktalar verilen karenin pikselidir.
@@ -95,18 +99,7 @@ class HandTracker:
             frame_bgr = self.enhance(frame_bgr, factor)
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False
-        result = self._model(factor).process(rgb)
-
-        raw = []
-        sides = result.multi_handedness or ()
-        for index, landmarks in enumerate(result.multi_hand_landmarks or ()):
-            # Piksele çevirme, 16:9 en-boy oranının mesafeleri bozmasını önler.
-            points = np.array(
-                [(lm.x * width, lm.y * height) for lm in landmarks.landmark],
-                dtype=np.float32,
-            )
-            side = sides[index].classification[0].label if index < len(sides) else None
-            raw.append((side, points))
+        raw = self._model(factor).detect(rgb, width, height)
         now = time.perf_counter()
         recorder = self.recorder
         if recorder is not None:
@@ -114,14 +107,17 @@ class HandTracker:
         return self.book.update(hands_from_landmarks(raw), now)
 
     @staticmethod
-    def draw(frame, hand):
-        """El iskeletini karenin üzerine çizer."""
+    def draw(frame: np.ndarray, hand) -> None:
+        """El iskeletini sabit HAND_CONNECTIONS kullanarak karenin üzerine çizer."""
         pixels = hand.points.astype(int).tolist()
-        for start, end in mp.solutions.hands.HAND_CONNECTIONS:
+        for start, end in HAND_CONNECTIONS:
             cv2.line(frame, pixels[start], pixels[end], (255, 255, 255), round(2 * config.UI_SCALE))
         for point in pixels:
             cv2.circle(frame, point, round(4 * config.UI_SCALE), (0, 200, 255), -1)
 
-    def close(self):
+    def close(self) -> None:
         for model in self._hands.values():
             model.close()
+
+
+__all__ = ["HAND_CONNECTIONS", "HandTracker", "LegacyHandsBackend", "_LOW_LIGHT_STEPS", "_make_hands"]

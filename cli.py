@@ -32,6 +32,10 @@ def parse_args(argv=None):
     parser.add_argument("--audio-source", type=str.upper, choices=("SYS", "MIC"),
                         help="ses kaynagi: sistem sesi veya mikrofon")
     parser.add_argument("--audio", action="store_true", help="ses tepkili isigi acilista ac")
+    parser.add_argument("--vision-backend", type=str.lower, choices=("legacy", "tasks"),
+                        help="MediaPipe arka ucu: legacy (mp.solutions) veya tasks (HandLandmarker/ImageSegmenter)")
+    parser.add_argument("--segmenter", type=str.lower, choices=("auto", "mediapipe", "rvm"),
+                        help="kisi segmentasyonu: auto, mediapipe veya rvm (Robust Video Matting ONNX)")
     parser.add_argument("--log-level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"),
                         default="INFO", help="gunluk ayrinti seviyesi (varsayilan INFO)")
     return parser.parse_args(argv)
@@ -46,3 +50,7 @@ def apply_environment(args):
         os.environ["KAMERA_WIDTH"], os.environ["KAMERA_HEIGHT"] = str(width), str(height)
     if args.audio_source:
         os.environ["KAMERA_AUDIO_SOURCE"] = args.audio_source
+    if getattr(args, "vision_backend", None):
+        os.environ["KAMERA_VISION_BACKEND"] = args.vision_backend
+    if getattr(args, "segmenter", None):
+        os.environ["KAMERA_SEGMENTER"] = args.segmenter

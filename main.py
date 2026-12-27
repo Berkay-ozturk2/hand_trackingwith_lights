@@ -366,12 +366,16 @@ def render_scene(engine, orb, frame, control, hands, dt, person_mask=None,
 
 
 def parse_args(argv=None):
-    """Komut satırı; verilmeyen kamera ve ses kaynağı config'ten gelir."""
+    """Komut satırı; verilmeyen kamera, ses kaynağı ve görüntü arka ucu config'ten gelir."""
     args = cli.parse_args(argv)
     if args.camera is None:
         args.camera = config.CAMERA_INDEX
     if args.audio_source is None:
         args.audio_source = config.AUDIO_SOURCE
+    if getattr(args, "vision_backend", None) is None:
+        args.vision_backend = config.VISION_BACKEND
+    if getattr(args, "segmenter", None) is None:
+        args.segmenter = config.SEGMENTER_BACKEND
     return args
 
 
@@ -769,6 +773,8 @@ def main(argv=None):
         raise SystemExit("--resolution yalnızca 'python main.py' ile çalışır; main() için önce "
                          "KAMERA_WIDTH ve KAMERA_HEIGHT ayarlanmalı.")
     config.CAMERA_INDEX, config.AUDIO_SOURCE = args.camera, args.audio_source
+    config.VISION_BACKEND = args.vision_backend
+    config.SEGMENTER_BACKEND = args.segmenter
     AppController(args).run()
 
 

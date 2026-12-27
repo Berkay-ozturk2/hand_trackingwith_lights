@@ -27,7 +27,21 @@ VIRTUAL_CAM_ENABLED = False  # True: --virtual-cam vermeden de açılışta yay�
 VIRTUAL_CAM_FPS = 30
 VIRTUAL_CAM_MIRROR = False  # yayın ayna olmasın; önizleme MIRROR ayarına uyar
 
-# MediaPipe Hands
+# MediaPipe Hands ve görüntü işleme arka ucu ("legacy": mp.solutions | "tasks": MediaPipe Tasks API)
+VISION_BACKENDS = ("legacy", "tasks")
+VISION_BACKEND = os.environ.get("KAMERA_VISION_BACKEND", "legacy").lower()
+if VISION_BACKEND not in VISION_BACKENDS:
+    VISION_BACKEND = "legacy"
+MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+HAND_LANDMARKER_MODEL = os.path.join(MODELS_DIR, "hand_landmarker.task")
+SELFIE_SEGMENTER_MODEL = os.path.join(MODELS_DIR, "selfie_segmenter_landscape.tflite")
+SEGMENTER_BACKENDS = ("auto", "mediapipe", "rvm")
+SEGMENTER_BACKEND = os.environ.get("KAMERA_SEGMENTER", "auto").lower()
+if SEGMENTER_BACKEND not in SEGMENTER_BACKENDS:
+    SEGMENTER_BACKEND = "auto"
+RVM_MODEL = os.path.join(MODELS_DIR, "rvm_mobilenetv3_fp32.onnx")
+RVM_DOWNSAMPLE_RATIO = 0.75  # 1/4 kare (320x180) için iç RVM ölçeği; saç kenarları keskin ve hızlı
+
 MIN_DETECTION_CONFIDENCE = 0.7
 MIN_TRACKING_CONFIDENCE = 0.7
 MAX_NUM_HANDS = 2

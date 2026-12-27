@@ -29,6 +29,7 @@ class CameraConfig:
     virtual_cam_enabled: bool = False
     virtual_cam_fps: int = 30
     virtual_cam_mirror: bool = False
+    vision_backend: str = config.VISION_BACKEND
 
     @property
     def ui_scale(self) -> float:
@@ -72,6 +73,7 @@ class LightingConfig:
     spot_radius_720p: float = 200.0
     rim_strength: float = config.RIM_STRENGTH
     sharpen_strength: float = config.SHARPEN_STRENGTH
+    segmenter: str = config.SEGMENTER_BACKEND
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,7 @@ class AppConfig:
             virtual_cam_enabled=self.camera.virtual_cam_enabled,
             virtual_cam_fps=self.camera.virtual_cam_fps,
             virtual_cam_mirror=self.camera.virtual_cam_mirror,
+            vision_backend=self.camera.vision_backend,
         )
         return AppConfig(camera=cam, gestures=self.gestures, lighting=self.lighting, audio=self.audio)
 
@@ -128,6 +131,8 @@ class AppConfig:
     def from_env(cls, env: Mapping[str, str] | None = None) -> AppConfig:
         """Ortam değişkenlerinden (KAMERA_*) yalıtılmış bir AppConfig oluşturur."""
         source_env = os.environ if env is None else env
+        raw_backend = source_env.get("KAMERA_VISION_BACKEND", config.VISION_BACKEND).lower()
+        vision_backend = raw_backend if raw_backend in config.VISION_BACKENDS else "legacy"
         cam = CameraConfig(
             camera_index=_read_int(source_env, "KAMERA_CAMERA_INDEX", config.CAMERA_INDEX, 0),
             frame_width=_read_int(source_env, "KAMERA_WIDTH", config.FRAME_WIDTH, 320),
@@ -137,13 +142,16 @@ class AppConfig:
             virtual_cam_enabled=config.VIRTUAL_CAM_ENABLED,
             virtual_cam_fps=config.VIRTUAL_CAM_FPS,
             virtual_cam_mirror=config.VIRTUAL_CAM_MIRROR,
+            vision_backend=vision_backend,
         )
+        raw_seg = source_env.get("KAMERA_SEGMENTER", config.SEGMENTER_BACKEND).lower()
+        segmenter = raw_seg if raw_seg in config.SEGMENTER_BACKENDS else "auto"
         raw_audio = source_env.get("KAMERA_AUDIO_SOURCE", config.AUDIO_SOURCE).upper()
         audio_source = raw_audio if raw_audio in ("SYS", "MIC") else "SYS"
         return cls(
             camera=cam,
             gestures=GestureConfig(),
-            lighting=LightingConfig(),
+            lighting=LightingConfig(segmenter=segmenter),
             audio=AudioConfig(source=audio_source),
         )
 
@@ -172,10 +180,24 @@ class AppConfig:
             ),
             virtual_cam_fps=base.camera.virtual_cam_fps,
             virtual_cam_mirror=base.camera.virtual_cam_mirror,
+            vision_backend=getattr(args, "vision_backend", None) or base.camera.vision_backend,
+        )
+        seg_arg = getattr(args, "segmenter", None) or base.lighting.segmenter
+        lighting = LightingConfig(
+            mask_scale=base.lighting.mask_scale,
+            segmentation_async=base.lighting.segmentation_async,
+            segmentation_interval=base.lighting.segmentation_interval,
+            auto_low_light=base.lighting.auto_low_light,
+            low_light_on=base.lighting.low_light_on,
+            low_light_off=base.lighting.low_light_off,
+            spot_radius_720p=base.lighting.spot_radius_720p,
+            rim_strength=base.lighting.rim_strength,
+            sharpen_strength=base.lighting.sharpen_strength,
+            segmenter=str(seg_arg).lower(),
         )
         return cls(
             camera=cam,
             gestures=base.gestures,
-            lighting=base.lighting,
+            lighting=lighting,
             audio=AudioConfig(source=str(audio_src).upper()),
         )
