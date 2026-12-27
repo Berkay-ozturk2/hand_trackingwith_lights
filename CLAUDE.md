@@ -21,9 +21,10 @@ Her sorumluluk ayrı modülde tutulur:
 | `lighting.py` | Sanal ışık motoru |
 | `effects/` | Görsel efektler paketi; `from effects import ...` ile kullanılır |
 | `effects/common.py` | Ortak sabitler ve yardımcılar (tema rengi, neon çizim, parlama sprite'ı) |
-| `effects/butterfly.py` | Parçacık temaları: kelebek, ateşböceği, köz, kar tanesi |
+| `effects/butterfly.py` | Kristal kelebek sürüsü: fasetli prizma kanatlar, kadrajda kalıcı dolaşma |
+| `effects/particles.py` | Parçacık temaları: ateşböceği, köz, kar tanesi (`P`) |
 | `effects/crystals.py` | Kristal sürüsü, hortum ve iki el arası köprü |
-| `effects/orb.py` | Işık Paslaşma topu, portal ve kuyruk |
+| `effects/orb.py` | Işık Paslaşma durumları: top, portal, kuyruk, kelebekler, kristal sürüsü ve hortum arasındaki geçişler |
 | `effects/plasma_arc.py` | İki el arasında titreşen fraktal plazma arkı (`Q`) |
 | `effects/light_paint.py` | Işıkla çizim: işaret parmağıyla havada neon izler (`W`) |
 | `effects/audio_mapper.py` | Sese tepki veren ışık eşlemesi |
@@ -46,7 +47,7 @@ Her sorumluluk ayrı modülde tutulur:
 
 - Kamera ve mikrofon açmadan çalışır: sanal ortamın Python'u ile `python -m pytest` (pytest yoksa önce `pip install -r requirements-dev.txt`); süre testleri hariç: `python -m pytest -m "not perf"`
 - `tests/` altında hareket sınıflandırma, durum makinesi (örnek kayıtla uçtan uca), landmark kaydı, efekt katmanları, bölge düzenleme, presetler, arayüz, komut satırı ve başlatıcı testleri var; dosya dosya kapsam `README.md` içindedir.
-- Süre testleri (`perf`, 1280x720 p95): `test_performance.py` ışık motoru (33 ms), `test_perf_layers.py` katmanlar (8 ms) ve birleşik kare (33 ms), ayrıca `test_fixes.py` ve `test_tornado_bridge.py` içinde kristal çizimi. Eşikler gevşetilmez.
+- Süre testleri (`perf`, 1280x720 p95): `test_performance.py` ışık motoru (33 ms), `test_perf_layers.py` katmanlar (8 ms) ve birleşik kare (33 ms), ayrıca `test_fixes.py`, `test_tornado_bridge.py` ve `test_butterflies.py` içinde kristal ve kelebek çizimi. Eşikler gevşetilmez.
 - Örnek kayıt: `recordings/hand_session_20261215_205331.json`; yeni kayıtlar `.gitignore` ile repo dışında tutulur.
 - Kod değişikliği, testler geçince biter.
 - `main.py` kamerayı açıp `cv2.imshow` ile sonsuz döngüye girer; doğrulama için çalıştırılmaz.

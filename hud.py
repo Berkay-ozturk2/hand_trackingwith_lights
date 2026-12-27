@@ -18,13 +18,15 @@ except ImportError:  # yardım penceresi cv2.putText ile çizilir
 import colorwheel
 import config
 import regionbar
+from commands import LIGHT_KEY_HELP as _LIGHT_KEYS
+from commands import ORB_KEY_HELP as _ORB_KEYS
 from detector import Gesture
 from lighting import resolve_mode
 
 SELECTED = (0, 255, 255)  # seçili bölge vurgusu
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 ORB_HINT = ("Swipe: throw | Fist: grip | 5 fingers 0.8s: Portal | Victory: crystals | 5 wide: tornado"
-            " | 3: lighting")
+            " | Thumbs together: butterflies | Snap: shatter | 3: lighting")
 HINT = "Fist 2s:Lantern | 1 hold:Edit region | 2:Mode | Open:Spot | Pinch x2:Region | Open+1:Color | 3:Switch mode"
 PANEL = (24, 24, 24)
 PANEL_ALPHA = 0.65
@@ -73,7 +75,7 @@ def draw_hud(frame, fps, control, vcam_on=False, audio_text=""):
     orb_mode = control.orb_mode  # ORB_PASS'te aydınlatma kilidi geçerli değildir
     locked = control.locked and not orb_mode
     status, dot = ("LOCKED", LOCKED_DOT) if locked else ("ACTIVE", ACTIVE_DOT)
-    status += (" | ORB PASS (PORTAL)" if "PORTAL" in control.orb_status else " | ORB PASS (TORNADO)" if "TORNADO" in control.orb_status else " | ORB PASS (CRYSTALS)" if "CRYSTALS" in control.orb_status else " | ORB PASS") if orb_mode else (" | LIGHTING (LANTERN)" if control.lantern else " | LIGHTING")
+    status += (" | ORB PASS (PORTAL)" if "PORTAL" in control.orb_status else " | ORB PASS (TORNADO)" if "TORNADO" in control.orb_status else " | ORB PASS (CRYSTALS)" if "CRYSTALS" in control.orb_status else " | ORB PASS (BUTTERFLIES)" if "BUTTERFLIES" in control.orb_status else " | ORB PASS") if orb_mode else (" | LIGHTING (LANTERN)" if control.lantern else " | LIGHTING")
     region = control.selected
     custom = (region or control).custom_rgb is not None and not control.lights_off
     name = "RGB" if custom else resolve_mode(control, region).name
@@ -351,6 +353,8 @@ def _debug_lines(hand):
                       f" close<{config.FINGER_CLOSE_MARGIN:.2f}", value > config.FINGER_OPEN_MARGIN))
     lines.append((f"thumb splay {hand.thumb_splay:4.2f}  5-open>{config.FIVE_THUMB_SPLAY_MIN:.2f}",
                   hand.thumb_splay > config.FIVE_THUMB_SPLAY_MIN))
+    lines.append((f"snap tm={hand.thumb_middle_ratio:.2f} armed={'Y' if hand.snap_armed else 'N'}"
+                  f"  touch<{config.SNAP_CONTACT_MAX:.2f}", hand.snap_armed))
     lines.append((f"pinch {hand.pinch_ratio:4.2f}  ok<{config.OK_SIGN_MAX_PINCH:.2f}"
                   f"  pinch<{config.PINCH_SELECT_THRESHOLD:.2f}", hand.pinch_ratio < config.OK_SIGN_MAX_PINCH))
     lines.append((f"speed {speed:5.0f} px/s  throw>{config.ORB_THROW_SPEED_THRESHOLD:.0f}",
@@ -388,19 +392,11 @@ _ORB_GESTURES = (
     (("🌀", "FIVE wide 0.35s in swarm: CRYSTAL TORNADO"),),
     (("✌", "VICTORY 0.35s in tornado: fling out"),),
     (("✊", "FIST 0.35s in tornado: gather to orb"),),
-    (("💎", "C in swarm/tornado: prism theme"),),
+    (("🦋", "Two open palms, thumbs touching: CRYSTAL BUTTERFLIES"),),
+    (("🫰", "SNAP fingers: butterflies shatter into crystals"),),
+    (("💎", "C in swarm/tornado/butterflies: prism theme"),),
     (("🤏", "Pinch both hands 0.35s: PLASMA ARC"), ("✊", "FIST 0.35s: arc off"),),
     (("🤟", "THREE fingers 0.75s: switch to LIGHTING"),),
-)
-_ORB_KEYS = (
-    "C: orb color   L: grip toggle   X: clear orb + arc + paint",
-    "Q: plasma arc between two hands",
-    "M: audio light   A: style   S: source SYS/MIC",
-    "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
-    "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
-    "F1-F5: load scene preset   Shift+F1-F5: save scene",
-    "T: switch mode   V: virtual cam   B: record hands",
-    "D: debug/skeleton   H: hide HUD   K/?: help   ESC: quit",
 )
 _LIGHT_GESTURES = (
     (("✋", "Open palm: spot light follows hand"),),
@@ -413,27 +409,8 @@ _LIGHT_GESTURES = (
     (("✌", "VICTORY 0.35s: next mode"), ("✌", "VICTORY x2: sync"),),
     (("👌", "OK 0.7s: delete region"), ("🤙", "SHAKA: lock"),),
     (("✏", "Light paint (W): INDEX draws, other pose lifts pen"),),
-    (("🔦", "FIST 2s: lantern"), ("🦋", "Butterfly (2 hands): particles"),),
+    (("🔦", "FIST 2s: lantern"),),
     (("🤟", "THREE fingers 0.75s: switch to ORB PASS"),),
-)
-_LIGHT_KEYS = (
-    "MOUSE on region: drag to move, corner/side handle to resize",
-    "SHIFT+corner: keep ratio   CLICK on empty area: background",
-    "WHEEL on region: resize   SHIFT+WHEEL: width   CTRL+WHEEL: height",
-    "ARROWS: move region   SHIFT+ARROWS: width/height",
-    "0: background   1-9: region   Tab: next target",
-    "Z: delete region   R: clear all   U: undo",
-    "M: audio light   A: style   S: source SYS/MIC",
-    "E: back aura OFF/AURA/SPECTRUM/WAVE (behind you)",
-    "F: background blur OFF/SOFT/STRONG   G: two-color rim light",
-    "P: particles BUTTERFLY/FIREFLY/EMBERS/SNOW",
-    "Q: plasma arc between two hands",
-    "W: light paint OFF/FADE/HOLD   X: clear   U: undo stroke",
-    "N: next light mode   +/-: brightness   O: lights off",
-    "F1-F5: load scene preset   Shift+F1-F5: save scene",
-    "L: lock   T: switch mode   V: virtual cam",
-    "B: record hands   D: debug   H: hide HUD   K/?: help   ESC: quit",
-    "ENTER/ESC while moving/resizing a region: place it",
 )
 
 
@@ -463,7 +440,7 @@ def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debu
     """Alt şeridin grupları; her grup (yazı, durum) listesidir.
 
     Durum: True açık, False kapalı, None tek seferlik komut, "REC" kayıt sürüyor.
-    B, D, Q ve W yalnızca açıkken, çizim X'i yalnızca çizgi varken, P yalnızca kelebek dışı temada görünür; U ve ESC yalnızca yardım panelindedir.
+    B, D, Q ve W yalnızca açıkken, çizim X'i yalnızca çizgi varken, P yalnızca Işık Paslaşma'da ve kelebek dışı temada görünür; U ve ESC yalnızca yardım panelindedir.
     """
     bokeh, aura = control.bokeh, control.back_aura
     effects = [("F:Bokeh" if bokeh == "OFF" else f"F:{bokeh.capitalize()}", bokeh != "OFF"),
@@ -479,11 +456,11 @@ def shortcut_items(control, audio_on=False, vcam_on=False, recording=False, debu
     if debug_on:
         system.append(("D:Debug", True))
     if control.orb_mode:
+        if particles != "BUTTERFLY":
+            effects.append((f"P:{particles.capitalize()}", True))
         return [[("C:Color", None), ("L:Grip", None), ("X:Clear", None)], effects,
                 [("T:Light", None)] + system]
     groups = [[("N:Mode", None), ("+/-:Dim", None), ("O:Off", control.lights_off)], effects]
-    if particles != "BUTTERFLY":
-        effects.append((f"P:{particles.capitalize()}", True))
     if control.painting:
         effects.append((f"W:{control.paint_mode.capitalize()}", True))
         if has_paint:

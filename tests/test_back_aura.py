@@ -8,7 +8,7 @@ import hud
 import main
 from audio import AudioReactiveAnalyzer, AudioState
 from detector import ControlState
-from effects import BackAuraSystem, ButterflyParticleSystem, LightOrbSystem
+from effects import BackAuraSystem, LightOrbSystem
 from lighting import VirtualLightingEngine
 
 W, H, S = config.FRAME_WIDTH, config.FRAME_HEIGHT, config.MASK_SCALE
@@ -251,8 +251,7 @@ def test_scene_passes_the_lantern_level(monkeypatch):
     aura, black = settled(control, mask, loud()), np.zeros((H, W, 3), np.uint8)
     for level in (0.0, 1.0):
         engine.lantern_level = level
-        output = main.render_scene(engine, LightOrbSystem(), ButterflyParticleSystem(), black, control,
-                                   [], DT, mask, audio_state=loud(), back_aura=aura)
+        output = main.render_scene(engine, LightOrbSystem(), black, control, [], DT, mask, audio_state=loud(), back_aura=aura)
         assert output.any() == (level == 0.0)
 
 
@@ -278,10 +277,10 @@ def test_layer_is_drawn_after_lighting_and_before_foreground(orb_mode):
             order.append("engine")
             return frame.copy()
 
-    main.render_scene(Stub("engine"), Stub("orb"), Stub("butterflies"), np.zeros((H, W, 3), np.uint8),
+    main.render_scene(Stub("engine"), Stub("orb"), np.zeros((H, W, 3), np.uint8),
                       ControlState(orb_mode=orb_mode, back_aura="AURA"), [], DT, person_mask(),
                       back_aura=Stub("aura"))
-    assert order == ["engine", "aura", "butterflies", "orb"]
+    assert order == ["engine", "aura", "orb"]
 
 
 def test_key_cycles_modes():

@@ -1,317 +1,319 @@
-"""Avuçlardan çıkan parçacıklar: kelebek, ateşböceği, köz ve kar tanesi; önceden çizilmiş sprite'larla."""
-
-import math
+"""Kristal kelebek sürüsü (ORB_PASS): fasetli prizma kanatlar ve kadrajda kalıcı dolaşma."""
 
 import cv2
 import numpy as np
 
 import config
 
-from .common import TAU, _bake_glow, theme_color
+from .common import TAU
 
-_LOBE_POINTS = 14
-
-
-def _lobe(center, axes, tilt):
-    """Eğik elips kanat lobu: (_LOBE_POINTS, 2) birim koordinat."""
-    angles = np.linspace(0.0, TAU, _LOBE_POINTS, endpoint=False)
-    x, y = axes[0] * np.cos(angles), axes[1] * np.sin(angles)
-    cos, sin = math.cos(tilt), math.sin(tilt)
-    return np.stack((center[0] + x * cos - y * sin, center[1] + x * sin + y * cos), axis=1)
-
-
-def _wings(lobes):
-    """Sağ üst/alt lobları aynalayıp 4 kanat lobu üretir: (4, N, 2)."""
-    right = [_lobe(*lobe) for lobe in lobes]
-    left = [r * (-1.0, 1.0) for r in right]
-    return np.array([right[0], left[0], right[1], left[1]], np.float32)
-
-
-# Üst kanatlar büyük, alt kanatlar küçük; ikinci takım aynı lobların iç parlak bölgesi.
-_OUTER = _wings((((0.52, -0.38), (0.52, 0.42), -0.45), ((0.36, 0.42), (0.34, 0.28), 0.5)))
-_INNER = _wings((((0.52, -0.38), (0.26, 0.20), -0.45), ((0.36, 0.42), (0.16, 0.13), 0.5)))
-_SPREAD_STEPS = 10  # kanat açıklığı bu kadar adımda önceden çizilir
-_SIZE_BUCKETS = 4  # kelebek boyu bu kadar boy sınıfına yuvarlanır
-
-
-def _bake(size, spread):
-    """Tek bir kanat açıklığının sprite'ı: (alfa, parlak bölge, merkez x, merkez y).
-
-    Alfa; dört kanat lobunu, gövdeyi, altındaki parıltı izini ve bulanık parıltıyı içerir.
-    İkisi de 3 kanallı uint8'dir (renkle kanal kanal çarpılır).
-    """
-    pad = int(size * 0.45) + 3
-    half_w = int(size * 1.1) + pad
-    up = int(size * 0.95) + pad
-    down = int(size * 2.3) + pad  # altta iz için yer
-    shape = (up + down, 2 * half_w)
-    alpha = np.zeros(shape, np.uint8)
-    shine = np.zeros(shape, np.uint8)
-    origin = np.array((half_w, up), np.float32)
-    scale = np.array((size * spread, size), np.float32)
-    for lobes, target in ((_OUTER, alpha), (_INNER, shine)):
-        polygons = [(lobe * scale + origin).astype(np.int32) for lobe in lobes]
-        cv2.fillPoly(target, polygons, 255, cv2.LINE_AA)
-    body = max(1, round(1.6 * config.UI_SCALE))
-    top, bottom = (half_w, int(up - size * 0.5)), (half_w, int(up + size * 0.55))
-    for target in (alpha, shine):
-        cv2.line(target, top, bottom, 255, body, cv2.LINE_AA)
-    # Parıltı izi: gövdenin altında sönen çizgi
-    trail = np.zeros(shape, np.uint8)
-    steps = 6
-    for k in range(steps):
-        a = (half_w, int(up + size * 0.55 + k * size * 0.28))
-        b = (half_w, int(up + size * 0.55 + (k + 1) * size * 0.28))
-        cv2.line(trail, a, b, int(120 * (1 - k / steps)), max(1, round(2 * config.UI_SCALE)), cv2.LINE_AA)
-    alpha = cv2.max(alpha, trail)
-    kernel = (int(size * 0.5) | 1) + 2
-    glow = cv2.GaussianBlur(alpha, (kernel, kernel), 0)
-    alpha = cv2.addWeighted(alpha, 1.0, glow, 0.7, 0.0)
-    shine = cv2.multiply(shine, alpha, scale=1.0 / 255.0)  # parlak bölge alfa ile sınırlı
-    return (cv2.merge([alpha] * 3), cv2.merge([shine] * 3), half_w, up)
+# Sağ kanat çifti, birim koordinat (y aşağı); sol taraf x ekseninde aynasıdır.
+_WING = np.array([
+    (0.04, -0.12), (0.24, -0.68), (0.66, -1.04), (1.08, -1.00),  # üst kanat: kök, ön kenar, kıvrık uç
+    (0.86, -0.56), (0.94, -0.20), (0.60, 0.02),  # hafif oyuk dış kenar
+    (0.04, 0.02), (0.64, 0.08), (0.80, 0.42), (0.56, 0.72),  # alt kanat
+    (0.48, 1.24), (0.20, 0.62),  # kuyruk ucu ve ortadaki V çentiğin kenarı
+], np.float32)
+# Köklerden dışa ışın gibi açılan 7 faset (iki kanat çiftinde 14); üçgenler son köşeyi yineler.
+_FACETS = np.array([(0, 1, 2, 2), (0, 2, 3, 3), (0, 3, 4, 4), (0, 4, 5, 6),
+                    (7, 8, 9, 9), (7, 9, 10, 10), (7, 10, 11, 12)])
+_UPPER, _LOWER = slice(0, 7), slice(7, 13)  # köşelerin üst ve alt kanat dilimleri
+_CONTOUR = np.array(((0, 1, 2, 3, 4, 5, 6), (7, 8, 9, 10, 11, 12, 12)))  # üst+alt tek 7-köşeli dizi
+_RIBS = np.array(((0, 2), (0, 3), (0, 4), (7, 9), (7, 10)))  # fasetlerin birleştiği çizgiler
+_LIT = slice(1, 4)  # sol üstten gelen ışığı alan ön kenar
+_GLINTS = np.array((3, 2, 11, 5))  # parıldayabilen köşeler
+_BODY = [(0.0, -0.30), (0.0, 0.42)]
+_FEELERS = [(0.0, -0.30), (0.10, -0.58), (0.24, -0.74), (0.0, -0.30), (-0.10, -0.58), (-0.24, -0.74)]
+_LOBES = [(0.55, -0.53), (-0.55, -0.53), (0.0, 0.53)]  # hale merkezleri: sağ ve sol üst kanat, alt kanatlar
+# Bir kelebeğin bütün noktaları: sağ kanat (13), sol kanat (13), gövde (2), duyargalar (2 x 3), hale (3)
+_POINTS = np.concatenate([_WING, _WING * (-1.0, 1.0), _BODY, _FEELERS, _LOBES]).astype(np.float32)
+_POINTS_X = _POINTS[:, 0]
+_POINTS_Y = _POINTS[:, 1]
+_POINTS_LIFT = 0.22 * np.abs(_POINTS_X)
+_GLASS_SHADE = (75, 75, 75)  # camın altındaki zeminden çıkarılan parlaklık
+_THIRDS = np.arange(3, dtype=np.float32) * (TAU / 3.0)
+_SIDE_PHASE = np.array((0.0, 0.9), np.float32)[None, :, None]
+_GLINT_X = np.array(((-1, 0), (1, 0)), np.int32)
+_GLINT_Y = np.array(((0, -1), (0, 1)), np.int32)
+_SCALE = 8  # hale katmanının küçültme oranı (1/8: yumuşak hale, 4x az blur işi)
+_COLUMNS = 4  # tuvalde yan yana hücre sayısı
+_FACET_BASE_GAIN = 0.72  # 4 bağımsız sabit renk kovası (P, S, A + SP parıltı) için faset parlaklığı
 
 
-def _centered(alpha, shine):
-    """Kare, merkezli sprite: _bake() ile aynı biçim."""
-    return alpha, shine, alpha.shape[1] // 2, alpha.shape[0] // 2
+class CrystalButterflyFlock:
+    """En fazla ORB_BUTTERFLY_MAX_COUNT prizma kelebek; doğduktan sonra kendiliğinden kaybolmazlar.
 
-
-def _bake_firefly(size):
-    """Yumuşak hale içinde parlak nokta."""
-    return _centered(_bake_glow(size, lambda d: 0.55 * (1.0 - d) ** 2 + 0.9 * np.exp(-(d / 0.22) ** 2)),
-                     _bake_glow(size, lambda d: np.exp(-(d / 0.20) ** 2)))
-
-
-def _bake_ember(size):
-    """Dikey, uzamış köz kıvılcımı: dar sıcak çekirdek ve zayıf hale."""
-    radius = max(int(size), 2)
-    axis = np.arange(-radius, radius + 1, dtype=np.float32) / radius
-    stretched = np.sqrt((axis[None, :] * 2.2) ** 2 + axis[:, None] ** 2)
-    core = np.exp(-(stretched / 0.38) ** 2) * (stretched < 1.0)
-    halo = _bake_glow(radius, lambda d: 0.35 * (1.0 - d) ** 2)
-    core = cv2.merge([np.round(255.0 * core).astype(np.uint8)] * 3)
-    return _centered(cv2.add(core, halo), cv2.multiply(core, core, scale=1.0 / 255.0))
-
-
-def _bake_snowflake(size, turn):
-    """6 kollu kar tanesi; turn 0..1, bir kol aralığı (60 derece) içindeki dönüş."""
-    half = int(size) + 4
-    alpha = np.zeros((2 * half + 1, 2 * half + 1), np.uint8)
-    fixed = 1 << 4  # 1/16 alt piksel
-
-    def point(radius, angle, base=(0.0, 0.0)):
-        return base[0] + radius * math.cos(angle), base[1] + radius * math.sin(angle)
-
-    def line(a, b):
-        cv2.line(alpha, *(tuple(round((half + v) * fixed) for v in p) for p in (a, b)), 255,
-                 max(1, round(config.UI_SCALE)), cv2.LINE_AA, 4)
-
-    for arm in range(6):
-        angle = TAU * (arm + turn) / 6.0
-        line((0.0, 0.0), point(size, angle))
-        for along, length in ((0.45, 0.30), (0.72, 0.22)):  # kolların yan dalları
-            joint = point(along * size, angle)
-            for side in (-1.0, 1.0):
-                line(joint, point(length * size, angle + side * TAU / 6.0, joint))
-    glow = cv2.GaussianBlur(alpha, (0, 0), 1.6 * config.UI_SCALE)
-    soft = cv2.addWeighted(alpha, 0.9, glow, 0.7, 0.0)
-    return _centered(cv2.merge([soft] * 3), cv2.merge([alpha] * 3))
-
-
-_BUTTERFLY, _FIREFLY, _EMBERS, _SNOW = range(len(config.PARTICLE_THEMES))
-
-
-class ButterflyParticleSystem:
-    """En fazla BUTTERFLY_MAX_COUNT parçacığı yöneten, kare başına hafif parçacık sistemi.
-
-    Yeni parçacıklar seçili temada doğar; tema değişince havadakiler kendi biçiminde söner.
+    İki katman: 1/4 ölçekte tek GaussianBlur'lu hale ve tam çözünürlükte (1/8 alt piksel) fasetler,
+    kromatik kontur, gümüş damar ve köşe parıltıları. Hepsi, kelebek başına bir hücresi olan küçük ve
+    bitişik bir tuvale çizilir (tam kare katmandan çok daha hızlı), sonra her hücre kendi yerinde kareye
+    eklenir. Camın altındaki zemin biraz koyulaşır ki parlak duvarda da renkler seçilsin.
     """
 
-    def __init__(self, seed=None):
-        self._rng = np.random.default_rng(seed)
+    def __init__(self, seed=17):
+        rng = self._rng = np.random.default_rng(seed)
+        n = config.ORB_BUTTERFLY_MAX_COUNT
+        self.count = 0
         self._carry = 0.0
-        self._count = 0
-        n = config.BUTTERFLY_MAX_COUNT
-        # Parçacık başına sütunlar; dizi başına bir değer
-        self._origin = np.zeros((n, 2), np.float32)
-        self._age = np.zeros(n, np.float32)
-        self._life = np.ones(n, np.float32)
-        self._rise = np.zeros(n, np.float32)
-        self._sway = np.zeros((n, 3), np.float32)  # genlik, frekans, faz
-        self._flap = np.zeros((n, 2), np.float32)  # frekans, faz
-        self._color = np.zeros((n, 3), np.uint8)
-        self._bucket = np.zeros(n, np.int32)
-        self._kind = np.zeros(n, np.int32)  # config.PARTICLE_THEMES sırası
-        self._wobble = np.zeros(n, np.float32)  # dikey salınım genliği (kelebekte 0)
-        self._theme = _BUTTERFLY
-        low, high = config.BUTTERFLY_SIZE
-        self._sizes = np.linspace(low, high, _SIZE_BUCKETS)
-        # sprite'lar açılışta bir kez çizilir: [boy sınıfı][kanat açıklığı adımı]
-        self._sprites = [
-            [_bake(size, 0.2 + 0.8 * (step + 0.5) / _SPREAD_STEPS) for step in range(_SPREAD_STEPS)]
-            for size in self._sizes
-        ]
-        bakers = {_FIREFLY: lambda size: [_bake_firefly(size)], _EMBERS: lambda size: [_bake_ember(size)],
-                  _SNOW: lambda size: [_bake_snowflake(size, step / _SPREAD_STEPS)
-                                       for step in range(_SPREAD_STEPS)]}
-        self._theme_sprites = {_BUTTERFLY: self._sprites}
-        for kind, bake in bakers.items():
-            low, high = config.PARTICLE_STYLES[config.PARTICLE_THEMES[kind]].size
-            self._theme_sprites[kind] = [bake(size) for size in np.linspace(low, high, _SIZE_BUCKETS)]
+        self._time = 0.0
+        self.pos = np.zeros((n, 2), np.float32)
+        self.vel = np.zeros((n, 2), np.float32)
+        self.age = np.zeros(n, np.float32)
+        self.size = rng.uniform(*config.ORB_BUTTERFLY_SIZE, n).astype(np.float32)
+        self._cruise = rng.uniform(*config.ORB_BUTTERFLY_CRUISE, n).astype(np.float32)
+        self._flap = rng.uniform(0, TAU, n).astype(np.float32)
+        self._flap_speed = rng.uniform(*config.ORB_BUTTERFLY_FLAP_SPEED, n).astype(np.float32)
+        self._tilt = np.zeros(n, np.float32)
+        # Yön sapması: iki farklı frekanslı sinüsün toplamı
+        self._wander_hz = np.stack([rng.uniform(0.10, 0.22, n), rng.uniform(0.30, 0.55, n)], 1).astype(np.float32)
+        self._wander_phase = rng.uniform(0, TAU, (n, 2)).astype(np.float32)
+        self._facet_phase = rng.uniform(0, TAU, (n, len(_FACETS), 2)).astype(np.float32)
+        self._glint_phase = rng.uniform(0, TAU, (n, 2, len(_GLINTS))).astype(np.float32)
+        self._chroma = rng.uniform(0, TAU, n).astype(np.float32)
+        self._chroma_unit = np.stack([np.cos(self._chroma), np.sin(self._chroma)], 1).astype(np.float32)
+        self._grid = np.stack([np.arange(n) % _COLUMNS, np.arange(n) // _COLUMNS], 1)
+        self._buffers = np.empty((2, 0), np.uint8)  # 3 kanallı katman ve SIMD cam gölgesi
+        self._small_buf = None  # 1/4 ölçekli hale tamponu
+        self._small_blur_buf = None  # bulanıklaştırılmış hale tamponu
 
     @property
-    def count(self):
-        return self._count
+    def centroid(self):
+        return tuple(float(v) for v in self.pos[:self.count].mean(axis=0))
 
     @property
-    def theme(self):
-        """Yeni doğacak parçacıkların teması (ASCII; HUD'da gösterilir)."""
-        return config.PARTICLE_THEMES[self._theme]
-
-    def cycle_theme(self):
-        """P tuşu: sıradaki parçacık temasına geçer ve adını döndürür."""
-        self._theme = (self._theme + 1) % len(config.PARTICLE_THEMES)
-        return self.theme
-
-    def set_theme(self, name):
-        """Adı verilen temaya geçer (preset yükleme); havadaki parçacıklar kendi temasında kalır."""
-        self._theme = config.PARTICLE_THEMES.index(name)
+    def spread(self):
+        """Kelebeklerin sürü merkezine ortalama uzaklığı, piksel."""
+        pos = self.pos[:self.count]
+        return float(np.hypot(*(pos - pos.mean(axis=0)).T).mean())
 
     def clear(self):
-        self._count = 0
-        self._carry = 0.0
+        self.count, self._carry = 0, 0.0
 
-    def update(self, dt, control):
-        """Parçacıkları ilerletir, kelebek pozu sürüyorsa yenilerini üretir."""
-        dt = min(max(dt, 0.0), 0.1)
-        if control.lights_off:
-            self.clear()  # yalnızca ışıklar tamamen kapanınca durur
-            return
-        n = self._count
-        self._age[:n] += dt
-        alive = self._age[:n] < self._life[:n]
-        if not alive.all():
-            keep = np.flatnonzero(alive)
-            for column in (self._origin, self._age, self._life, self._rise, self._sway,
-                           self._flap, self._bucket, self._color, self._kind, self._wobble):
-                column[:len(keep)] = column[keep]
-            self._count = len(keep)
+    # ---- Fizik ----
 
-        if not (control.butterfly and control.butterfly_origin is not None):
+    def begin(self, source, frame_size):
+        """Sürüyü ilk kelebekle başlatır; gerisi update() ile doğar."""
+        self.clear()
+        self._spawn(source, frame_size)
+
+    def _spawn(self, source, frame_size):
+        origin, tips = source
+        rng, i = self._rng, self.count
+        at = tips[rng.integers(len(tips))] if len(tips) and i and rng.random() < 0.5 else origin
+        heading = rng.uniform(-0.9, 0.9) * np.pi - np.pi / 2  # çoğunlukla yukarı doğru dağılır
+        self.pos[i] = np.clip(at, self.size[i], np.array(frame_size) - self.size[i])
+        self.vel[i] = np.array((np.cos(heading), np.sin(heading))) * config.ORB_BUTTERFLY_MAX_SPEED
+        self.age[i] = self._tilt[i] = 0.0
+        self.count += 1
+
+    def update(self, dt, source, frame_size):
+        """source: (iki başparmağın ortası, parmak uçları); poz sürmüyorsa None (yeni kelebek doğmaz)."""
+        self._time += dt
+        if source is None:
             self._carry = 0.0
-            return
-        intensity = min(max(control.flap_intensity, 0.0), 1.0)
-        rate = config.BUTTERFLY_RATE_MIN + (config.BUTTERFLY_RATE_MAX - config.BUTTERFLY_RATE_MIN) * intensity
-        if self._theme != _BUTTERFLY:
-            rate *= config.PARTICLE_STYLES[self.theme].rate
-        self._carry += rate * dt
-        spawn = int(self._carry)
-        self._carry -= spawn
-        theme = theme_color(control)
-        for _ in range(spawn):
-            if self._count >= config.BUTTERFLY_MAX_COUNT:
-                break
-            self._spawn(control, theme)
-
-    def _spawn(self, control, theme):
-        rng, i = self._rng, self._count
-        tips = control.butterfly_tips
-        # Yarısı iki başparmağın birleştiği noktadan, kalanı parmak uçlarından
-        if tips and rng.random() < 0.5:
-            x, y = tips[rng.integers(len(tips))]
         else:
-            x, y = control.butterfly_origin
-        self._origin[i] = (x + rng.normal(0, 6 * config.UI_SCALE), y + rng.normal(0, 6 * config.UI_SCALE))
-        self._age[i] = 0.0
-        self._kind[i] = self._theme
-        self._wobble[i] = 0.0
-        if self._theme != _BUTTERFLY:
-            self._style_particle(i, config.PARTICLE_STYLES[self.theme])
-            self._count += 1
-            return
-        self._life[i] = rng.uniform(*config.BUTTERFLY_LIFE)
-        self._rise[i] = rng.uniform(*config.BUTTERFLY_RISE)
-        self._sway[i] = (rng.uniform(*config.BUTTERFLY_SWAY), rng.uniform(*config.BUTTERFLY_SWAY_HZ),
-                         rng.uniform(0, TAU))
-        self._flap[i] = (rng.uniform(*config.BUTTERFLY_FLAP_HZ), rng.uniform(0, TAU))
-        self._bucket[i] = rng.integers(_SIZE_BUCKETS)
-        if theme is not None and rng.random() < config.BUTTERFLY_THEME_SHARE:
-            color = theme
-        else:
-            color = config.BUTTERFLY_PALETTE[rng.integers(len(config.BUTTERFLY_PALETTE))]
-        self._color[i] = color
-        self._count += 1
-
-    def _style_particle(self, i, style):
-        """Kelebek dışındaki temaların hareket, boy ve rengi."""
-        rng = self._rng
-        self._life[i] = rng.uniform(*style.life)
-        self._rise[i] = rng.uniform(*style.rise)
-        self._sway[i] = rng.uniform(*style.sway), rng.uniform(*style.sway_hz), rng.uniform(0, TAU)
-        self._wobble[i] = rng.uniform(*style.wobble)
-        self._flap[i] = rng.uniform(*style.flap_hz) * rng.choice((-1.0, 1.0)), rng.uniform(0, TAU)
-        self._bucket[i] = rng.integers(_SIZE_BUCKETS)
-        self._color[i] = style.palette[rng.integers(len(style.palette))]
-
-    def _positions(self):
-        """Parçacıkların anlık (x, y) konumları, piksel."""
-        n = self._count
-        age, sway, wobble = self._age[:n], self._sway[:n], self._wobble[:n]
-        xs = self._origin[:n, 0] + sway[:, 0] * np.sin(TAU * sway[:, 1] * age + sway[:, 2])
-        ys = self._origin[:n, 1] - self._rise[:n] * age
-        # Farklı frekanslı ikinci salınım düz yolu organik kıvrımlara çevirir (kelebekte genlik 0).
-        curl = TAU * 0.63 * sway[:, 1] * age
-        xs = xs + 0.5 * wobble * np.sin(1.9 * curl)
-        ys = ys + wobble * np.sin(curl)
-        return xs, ys
-
-    def draw(self, frame):
-        """Parçacıkları karenin üzerine, her biri kendi ROI'sinde uint8 harmanlamayla çizer."""
-        n = self._count
+            self._carry += config.ORB_BUTTERFLY_RATE * dt
+            while self._carry >= 1.0:
+                self._carry -= 1.0
+                if self.count < config.ORB_BUTTERFLY_MAX_COUNT:
+                    self._spawn(source, frame_size)
+        n = self.count
         if n == 0:
             return
-        age = self._age[:n]
-        # Konum, kanat açıklığı ve sönme tüm parçacıklar için tek seferde (vektörel) hesaplanır
-        xs, ys = self._positions()
-        flap = self._flap[:n]
-        spread = 0.2 + 0.8 * np.abs(np.sin(TAU * flap[:, 0] * age + flap[:, 1]))
-        steps = np.minimum((spread * _SPREAD_STEPS).astype(np.int32), _SPREAD_STEPS - 1)
-        life = self._life[:n]
-        fade_in = np.minimum(age / config.BUTTERFLY_FADE_IN, 1.0)
-        t = np.clip((life - age) / config.BUTTERFLY_FADE_OUT, 0.0, 1.0)
-        fades = fade_in * t * t * (3.0 - 2.0 * t)  # smoothstep: ömür bitince yumuşakça söner
-        kind, turn = self._kind[:n], flap[:, 0] * age + flap[:, 1] / TAU
-        # Ateşböceği yavaşça nabız atar, köz titrek yanar, kar tanesi döner.
-        pulse = 0.5 + 0.5 * np.sin(TAU * turn)
-        fades = np.where(kind == _FIREFLY, fades * (0.25 + 0.75 * pulse * pulse), fades)
-        fades = np.where(kind == _EMBERS, fades * (0.65 + 0.35 * pulse), fades)
-        steps = np.where(kind == _BUTTERFLY, steps, np.where(
-            kind == _SNOW, (turn % 1.0 * _SPREAD_STEPS).astype(np.int32) % _SPREAD_STEPS, 0))
-        buckets = self._bucket[:n]
-        for i in range(n):
-            if fades[i] > 0.01:
-                self._blit(frame, self._theme_sprites[kind[i]][buckets[i]][steps[i]], int(xs[i]), int(ys[i]),
-                           float(fades[i]), self._color[i])
+        pos, vel, size = self.pos[:n], self.vel[:n], self.size[:n]
+        self.age[:n] += dt
+        self._flap[:n] = (self._flap[:n] + self._flap_speed[:n] * dt) % TAU
 
-    @staticmethod
-    def _blit(frame, sprite, x, y, fade, color):
-        """Sprite'ı (x, y) merkezli, yalnızca kendi kutusunda karenin üzerine harmanlar."""
-        alpha, highlight, cx, cy = sprite
-        height, width = frame.shape[:2]
-        sh, sw = alpha.shape[:2]
-        left, top = x - cx, y - cy
-        x1, y1 = max(left, 0), max(top, 0)
-        x2, y2 = min(left + sw, width), min(top + sh, height)
-        if x2 <= x1 or y2 <= y1:
+        # Kenar payında içeri dönüş: hız yönü içe doğru kavislenir, sert sekme yoktur.
+        margin = config.ORB_BUTTERFLY_MARGIN
+        bounds = np.array(frame_size, np.float32)
+        near = np.clip((margin - pos) / margin, 0.0, 1.0) - np.clip((pos - bounds + margin) / margin, 0.0, 1.0)
+        depth = np.minimum(np.hypot(near[:, 0], near[:, 1]), 1.0)
+        away = vel[:, 0] * near[:, 1] - vel[:, 1] * near[:, 0]  # içe dönmek için dönüş yönü
+        wander = 1.1 * np.sin(TAU * self._wander_hz[:n] * self._time + self._wander_phase[:n]).sum(axis=1)
+        facing_in = (vel * near).sum(axis=1) / (np.hypot(*vel.T) * np.maximum(depth, 1e-3) + 1e-3) > 0.8
+        turn = wander * (1.0 - depth) + np.where(facing_in, 0.0, np.where(away >= 0.0, 1.0, -1.0)
+                                                 * config.ORB_BUTTERFLY_TURN * depth)
+        cos, sin = np.cos(turn * dt), np.sin(turn * dt)
+        vel[:] = np.stack([vel[:, 0] * cos - vel[:, 1] * sin, vel[:, 0] * sin + vel[:, 1] * cos], 1)
+        speed = np.hypot(vel[:, 0], vel[:, 1]) + 1e-3
+        settle = 1.0 - np.exp(-dt / 0.7)  # doğuş hızı kısa sürede süzülme hızına iner
+        vel *= (1.0 + (self._cruise[:n] / speed - 1.0) * settle)[:, None]
+
+        # Ayrışma: yakın kelebekler birbirini hafifçe iter; kenar itkisi dönüşü destekler.
+        apart = pos[:, None] - pos[None]
+        gap = np.sqrt((apart ** 2).sum(-1)) + 1e-3
+        push = np.clip(1.0 - gap / config.ORB_BUTTERFLY_SEPARATION, 0.0, None)
+        np.fill_diagonal(push, 0.0)
+        force = (apart / gap[..., None] * push[..., None]).sum(axis=1) + 1.5 * near * np.abs(near)
+        vel += force * config.ORB_BUTTERFLY_PUSH * dt
+        speed = np.hypot(vel[:, 0], vel[:, 1]) + 1e-3
+        limited = np.clip(speed, config.ORB_BUTTERFLY_MIN_SPEED, config.ORB_BUTTERFLY_MAX_SPEED)
+        vel *= (limited / speed)[:, None]
+        pos += vel * dt
+        np.clip(pos, size[:, None], bounds - size[:, None], out=pos)  # güvenlik sınırı
+        lean = np.clip(vel[:, 0] / config.ORB_BUTTERFLY_CRUISE[1], -1.0, 1.0) * config.ORB_BUTTERFLY_TILT
+        self._tilt[:n] += (lean - self._tilt[:n]) * (1.0 - np.exp(-dt / 0.25))
+
+    # ---- Çizim ----
+
+    def _shape(self, scale, spread):
+        """Kelebeklerin merkeze göre bütün noktaları: (n, len(_POINTS), 2) piksel."""
+        n = self.count
+        spread, tilt = spread[:, None], self._tilt[:n, None]
+        x = _POINTS_X * spread
+        y = _POINTS_Y - _POINTS_LIFT * (1.0 - spread)  # kapanan kanat yukarı kalkar
+        cos, sin = np.cos(tilt), np.sin(tilt)
+        placed = np.stack([x * cos - y * sin, x * sin + y * cos], -1) * scale[:, None, None]
+        placed[..., 1] += (0.05 * np.sin(2.0 * self._flap[:n]) * scale)[:, None]  # çırpışla hafif iniş çıkış
+        return placed
+
+    def _ensure_canvas(self, canvas_h, canvas_w):
+        need = canvas_h * canvas_w * 3
+        if self._buffers.shape[1] < need:
+            self._buffers = np.empty((2, need), np.uint8)
+        sh, sw = canvas_h // _SCALE, canvas_w // _SCALE
+        if self._small_buf is None or self._small_buf.shape[0] < sh or self._small_buf.shape[1] < sw:
+            bh = max(sh, self._small_buf.shape[0] if self._small_buf is not None else 160)
+            bw = max(sw, self._small_buf.shape[1] if self._small_buf is not None else 160)
+            self._small_buf = np.empty((bh, bw, 3), np.uint8)
+            self._small_blur_buf = np.empty((bh, bw, 3), np.uint8)
+        layer = self._buffers[0, :need].reshape(canvas_h, canvas_w, 3)
+        shade = self._buffers[1, :need].reshape(canvas_h, canvas_w, 3)
+        shade.fill(0)
+        small = self._small_buf[:sh, :sw]
+        small.fill(0)
+        return layer, shade, small, self._small_blur_buf[:sh, :sw]
+
+    def draw(self, frame, palette, k=1.0, audio=None, lively=False):
+        """palette: CRYSTAL_THEMES sırasındaki (primary, secondary, accent, specular) BGR renkleri."""
+        n = self.count
+        if n == 0 or k < 0.02:
             return
-        window = (slice(y1 - top, y2 - top), slice(x1 - left, x2 - left))
-        area = frame[y1:y2, x1:x2]
-        # out = roi * (1 - alpha*fade) + alpha*renk*fade + parlak_bölge*açık_ton*fade
-        inverse = cv2.convertScaleAbs(alpha[window], alpha=-fade, beta=255.0)
-        base = cv2.multiply(area, inverse, scale=1.0 / 255.0)
-        b, g, r = (float(c) for c in color)
-        tone = cv2.multiply(alpha[window], (b * fade, g * fade, r * fade, 0.0), scale=1.0 / 255.0)
-        lift = (0.55 * (255 - b) * fade, 0.55 * (255 - g) * fade, 0.55 * (255 - r) * fade, 0.0)
-        shine = cv2.multiply(highlight[window], lift, scale=1.0 / 255.0)
-        cv2.add(base, tone, dst=base)
-        cv2.add(base, shine, dst=area)
+        live = audio is not None and audio.available
+        bass, mid, treble = (audio.bass, audio.mid, audio.treble) if live else (0.0, 0.0, 0.0)
+        beat = 0.45 if live and audio.beat else 0.0
+        strong = 1.5 if lively else 1.0
+        hue = config.AUDIO_CRYSTAL_SHIFT * mid * strong
+        gain = min(k * (1.0 + 0.8 * bass + beat), 1.6)
+        spec_gain = min(k * (1.0 + 1.1 * bass + beat + config.AUDIO_CRYSTAL_GLINT * treble * strong), 2.0)
+        P, S, A, SP = palette
+        flap = self._flap[:n]
+        fade = np.clip(self.age[:n] / config.ORB_BUTTERFLY_FADE_IN, 0.0, 1.0)
+        fade = fade * fade * (3.0 - 2.0 * fade)
+        scale = self.size[:n] * (0.4 + 0.6 * fade)
+        spread = 0.28 + 0.72 * np.abs(np.cos(flap))
+        points = self._shape(scale, spread)
+
+        # Her kelebeğin tuvalde kendi hücresi vardır; üst üste gelenler karede ışık gibi toplanır.
+        reach = np.abs(points[:, :26]).max(axis=(0, 1)) + 1.5 * _SCALE + 0.08 * float(scale.max())
+        half_w, half_h = (int(np.ceil(value / _SCALE)) * _SCALE for value in reach)
+        corners = self._grid[:n] * (2 * half_w, 2 * half_h)
+        points += (corners + (half_w, half_h))[:, None]
+        canvas_h, canvas_w = -(-n // _COLUMNS) * 2 * half_h, _COLUMNS * 2 * half_w
+        layer, shade, small, small_blur = self._ensure_canvas(canvas_h, canvas_w)
+
+        # --- Katman 1 (1/8 ölçek): kanatların ve gövdenin prizma halesi ---
+        circle = cv2.circle
+        halo_gain = (0.36 * gain * fade)[:, None]
+        inv_scale = 1.0 / _SCALE
+        for lobe, radius, tone in ((-3, 0.56, P), (-2, 0.56, S), (-1, 0.52, A)):
+            centers = (points[:, lobe] * inv_scale).astype(np.int32).tolist()
+            radii = np.maximum((scale * (radius * inv_scale)).astype(np.int32), 1).tolist()
+            colors = np.minimum(tone * halo_gain, 255.0).tolist()
+            for center, rad, col in zip(centers, radii, colors):
+                circle(small, center, rad, col, -1)
+        cv2.GaussianBlur(small, (3, 3), 0.9, dst=small_blur)
+        cv2.resize(small_blur, (canvas_w, canvas_h), dst=layer, interpolation=cv2.INTER_LINEAR)
+
+        # --- Katman 2 (tam çözünürlük): fasetler ---
+        p8 = (points * 8.0).astype(np.int32)
+        w8, body, feelers = p8[:, :26].reshape(n, 2, 13, 2), p8[:, 26:28], p8[:, 28:34].reshape(n, 2, 3, 2)
+        contours = w8[:, :, _CONTOUR].reshape(n, 4, 7, 2)
+        flat_contours = contours.reshape(-1, 7, 2)
+        fill_poly = cv2.fillPoly
+        fill_poly(shade, flat_contours, _GLASS_SHADE, cv2.LINE_8, 3)
+
+        angle = (flap + 2.0 * self._tilt[:n])[:, None, None] + _SIDE_PHASE
+        phase = self._facet_phase[:n, None]
+        shine = 0.5 + 0.5 * np.cos(angle * 2.0 + phase[..., 1])
+        polygons = w8[:, :, _FACETS].reshape(-1, 4, 2)
+        levels = np.ceil(fade * 4.0).astype(np.int32)
+        all_full = bool((levels == 4).all())
+        fgain = gain * config.ORB_BUTTERFLY_FACET_GAIN
+        if all_full:
+            # Kanatları tek çağrıda P ile doldur, ardından yalnızca S, A ve SP fasetlerini bindir (<=4 fillPoly).
+            fill_poly(layer, flat_contours, np.minimum(P * (fgain * _FACET_BASE_GAIN), 255.0).tolist(),
+                      cv2.LINE_8, 3)
+            dom = np.floor((angle + phase[..., 0] + hue) * (3.0 / TAU) + 0.5).astype(np.int32) % 3
+            buckets = np.where(shine.reshape(-1) > 0.85, 3, dom.reshape(-1))
+            for b, tone_vec in (
+                (1, np.minimum(S * (fgain * _FACET_BASE_GAIN), 255.0).tolist()),
+                (2, np.minimum(A * (fgain * _FACET_BASE_GAIN), 255.0).tolist()),
+                (3, np.minimum(SP * fgain, 255.0).tolist()),
+            ):
+                sel = np.flatnonzero(buckets == b)
+                if sel.size:
+                    fill_poly(layer, polygons[sel], tone_vec, cv2.LINE_8, 3)
+        else:
+            # Doğuş sönümlemesi sürerken (<0.25 sn) her kelebeğin kendi fade değeriyle tam faset rengi.
+            weights = 0.5 + 0.5 * np.cos((angle + phase[..., 0] + hue)[..., None] + _THIRDS)
+            weights *= weights
+            weights *= weights
+            weights /= weights.sum(axis=-1, keepdims=True)
+            flash = (np.clip(shine - 0.88, 0.0, None) * 4.0)[..., None]
+            color = (weights @ palette[:3]) * (1.0 - flash) + SP * flash
+            color *= (0.35 + 0.65 * shine)[..., None] * (fgain * fade)[:, None, None, None]
+            np.minimum(color, 255.0, out=color)
+            fill_convex = cv2.fillConvexPoly
+            for polygon, tone in zip(polygons, color.reshape(-1, 3).tolist()):
+                fill_convex(layer, polygon, tone, cv2.LINE_8, 3)
+
+        # --- Çizgiler: aynı parlaklıktaki kelebekler birleştirilmiş çağrılarla çizilir ---
+        shift = config.CRYSTAL_CHROMA_PX * config.UI_SCALE * (1.0 + 1.2 * bass + beat) * 8.0
+        offset = (self._chroma_unit[:n] * shift).astype(np.int32)
+        sparkle = np.cos(3.0 * flap[:, None, None] + self._glint_phase[:n])
+        limit = 0.90 - 0.2 * min(bass + beat + treble * strong, 1.0)
+
+        P_l, S_l, SP_l = P.tolist(), S.tolist(), SP.tolist()
+        polylines = cv2.polylines
+        body_thick = max(1, round(2 * config.UI_SCALE))
+
+        def draw_lines(pts, tone, strength, closed=False, thickness=1):
+            polylines(layer, pts, closed, [min(ch * strength, 255.0) for ch in tone],
+                      thickness, cv2.LINE_8, 3)
+
+        groups = ((None, 1.0),) if all_full else (
+            (np.nonzero(levels == lvl)[0], lvl / 4.0) for lvl in np.unique(levels[levels > 0]).tolist()
+        )
+        for ids, dim in groups:
+            if ids is None:
+                wing, cont, moved, b_seg, f_seg = w8, contours, offset[:, None, None], body, feelers
+                glint_mask = sparkle > limit
+            else:
+                wing, cont = w8[ids], contours[ids]
+                moved, b_seg, f_seg = offset[ids][:, None, None], body[ids], feelers[ids]
+                glint_mask = (sparkle > limit) & (levels == round(dim * 4.0))[:, None, None]
+            draw_lines((cont - moved).reshape(-1, 7, 2), S_l, gain * dim, True)
+            draw_lines((cont + moved).reshape(-1, 7, 2), P_l, gain * dim, True)
+            draw_lines(wing[:, :, _RIBS].reshape(-1, 2, 2), SP_l, 0.55 * spec_gain * dim)
+            draw_lines(f_seg.reshape(-1, 3, 2), SP_l, 0.6 * spec_gain * dim)
+            draw_lines(wing[:, :, _LIT].reshape(-1, 3, 2), SP_l, spec_gain * dim)
+            draw_lines(b_seg, SP_l, 0.9 * spec_gain * dim, False, body_thick)
+            i, side, corner = np.nonzero(glint_mask)
+            if len(i):  # ışık alan köşede dört kollu küçük yıldız
+                arm = ((3.0 + 5.0 * (sparkle[i, side, corner] - limit) / (1.0 - limit) * spec_gain)
+                       * config.UI_SCALE * 8.0).astype(np.int32)[:, None, None]
+                center = w8[i, side, _GLINTS[corner]][:, None]
+                draw_lines(np.concatenate((center + arm * _GLINT_X, center + arm * _GLINT_Y), axis=0),
+                           SP_l, spec_gain * dim)
+
+        height, width = frame.shape[:2]
+        sub, add = cv2.subtract, cv2.add
+        for (column, row), (x, y) in zip(corners.tolist(), np.floor(self.pos[:n]).astype(np.int32).tolist()):
+            left, top = x - half_w, y - half_h
+            x1, y1, x2, y2 = max(left, 0), max(top, 0), min(x + half_w, width), min(y + half_h, height)
+            if x1 < x2 and y1 < y2:
+                part = slice(row + y1 - top, row + y2 - top), slice(column + x1 - left, column + x2 - left)
+                area = frame[y1:y2, x1:x2]
+                sub(area, shade[part], dst=area)
+                add(area, layer[part], dst=area)

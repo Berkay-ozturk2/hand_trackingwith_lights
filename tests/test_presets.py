@@ -160,18 +160,18 @@ class Audio:
 
 @pytest.fixture
 def app(folder, monkeypatch):
-    """main()'in kullandığı nesneler: durum makinesi, parçacıklar, ses, stil ve Shift tuşu."""
+    """main()'in kullandığı nesneler: durum makinesi, top (parçacık teması), ses, stil ve Shift tuşu."""
     class App:
-        machine, particles = main.GestureStateMachine(), main.ButterflyParticleSystem()
+        machine, orb = main.GestureStateMachine(), main.LightOrbSystem()
         audio, style, shift = Audio(), main.AudioLightMapper(), False
 
         def snapshot(self):
-            return (*scene_values(self.machine.state), self.particles.theme, self.audio.running,
+            return (*scene_values(self.machine.state), self.orb.particles.theme, self.audio.running,
                     self.style.style_name)
 
     app = App()
     monkeypatch.setattr(main, "GestureStateMachine", lambda: app.machine)
-    monkeypatch.setattr(main, "ButterflyParticleSystem", lambda: app.particles)
+    monkeypatch.setattr(main, "LightOrbSystem", lambda: app.orb)
     monkeypatch.setattr(main, "AudioReactiveAnalyzer", lambda: app.audio)
     monkeypatch.setattr(main, "AudioLightMapper", lambda: app.style)
     monkeypatch.setattr(main, "shift_pressed", lambda: app.shift)

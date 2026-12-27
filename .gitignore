@@ -12,6 +12,7 @@ env/
 .env
 .mcp.json
 .claude/
+CLAUDE.local.md
 
 # Yalnızca yerelde kullanılan geliştirme aracı (Gemini MCP sunucusu)
 gemini_mcp.py

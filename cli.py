@@ -32,6 +32,8 @@ def parse_args(argv=None):
     parser.add_argument("--audio-source", type=str.upper, choices=("SYS", "MIC"),
                         help="ses kaynagi: sistem sesi veya mikrofon")
     parser.add_argument("--audio", action="store_true", help="ses tepkili isigi acilista ac")
+    parser.add_argument("--log-level", type=str.upper, choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+                        default="INFO", help="gunluk ayrinti seviyesi (varsayilan INFO)")
     return parser.parse_args(argv)
 
 

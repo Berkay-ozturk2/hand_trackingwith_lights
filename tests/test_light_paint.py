@@ -7,7 +7,7 @@ import hud
 import main
 from audio import AudioState
 from detector import ControlState, Gesture, GestureStateMachine, HandState
-from effects import ButterflyParticleSystem, LightOrbSystem, LightPaintSystem, PlasmaArcSystem
+from effects import LightOrbSystem, LightPaintSystem, PlasmaArcSystem
 from lighting import VirtualLightingEngine
 from test_shortcut_bar import SIZES, Windows, record_text, run_main
 
@@ -247,7 +247,7 @@ def test_orb_mode_keeps_strokes_but_does_not_draw():
 def test_scene_draws_paint():
     paint, control = LightPaintSystem(), control_for()
     for x in range(300, 600, 20):
-        output = main.render_scene(VirtualLightingEngine(), LightOrbSystem(), ButterflyParticleSystem(),
+        output = main.render_scene(VirtualLightingEngine(), LightOrbSystem(),
                                    np.full((H, W, 3), 60, np.uint8), control, [hand(x, 300)], DT, paint=paint)
     assert output[300, 400].min() > 200
 

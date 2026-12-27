@@ -13,7 +13,7 @@ import recorder as recorder_module
 import regionbar
 from audio import _SILENT, AudioReactiveAnalyzer
 from detector import ControlState, analyze_hand
-from effects import ButterflyParticleSystem, LightOrbSystem, OrbState
+from effects import LightOrbSystem, OrbState
 from lighting import VirtualLightingEngine
 from recorder import LandmarkRecorder, load_recording
 
@@ -43,8 +43,7 @@ def test_orb_light_and_orb_share_position_in_same_frame(monkeypatch):
     monkeypatch.setattr(orb, "draw", draw)
     frame = np.full((H, W, 3), 60, np.uint8)
     for _ in range(4):
-        output = main.render_scene(engine, orb, ButterflyParticleSystem(), frame, ControlState(),
-                                   [], DT)
+        output = main.render_scene(engine, orb, frame, ControlState(), [], DT)
     assert lit == drawn
     assert len(set(drawn)) == 4  # top gerçekten hareket etti
     assert output.shape == frame.shape and output.dtype == np.uint8
@@ -297,3 +296,111 @@ def test_palm_facing_is_same_without_mirror(sample_recording):
             assert mirrored.palm_facing == plain.palm_facing
             seen.add(mirrored.palm_facing)
     assert True in seen
+
+
+def test_one_euro_filter_is_resolution_invariant(monkeypatch):
+    """1080p'deki (1.5x) hız ölçeği 720p ile aynı kesim frekansını üretir."""
+    from detector import OneEuroFilter2D
+
+    trajectory = [np.array([[100.0 + 18.0 * k, 200.0 + 6.0 * (k % 3)]], np.float32) for k in range(15)]
+
+    monkeypatch.setattr(config, "UI_SCALE", 1.0)
+    f720 = OneEuroFilter2D()
+    out720 = [f720(pt, k * DT) for k, pt in enumerate(trajectory)]
+
+    monkeypatch.setattr(config, "UI_SCALE", 1.5)
+    f1080 = OneEuroFilter2D()
+    out1080 = [f1080(pt * 1.5, k * DT) for k, pt in enumerate(trajectory)]
+
+    for p720, p1080 in zip(out720, out1080):
+        np.testing.assert_allclose(p1080, p720 * 1.5, atol=1e-4)
+
+
+def test_virtual_cam_prefers_bgr_and_falls_back_to_rgb(monkeypatch):
+    """VirtualCamera sürücü destekliyorsa BGR kareyi doğrudan (cvtColor olmadan) gönderir."""
+    import sys
+    import types
+    import virtual_cam
+
+    sent = []
+
+    class FakeCam:
+        device = "FakeCam"
+
+        def __init__(self, width, height, fps, fmt=None):
+            self.fmt = fmt
+
+        def send(self, frame):
+            sent.append((self.fmt, frame.copy()))
+
+        def close(self):
+            pass
+
+    fake_mod = types.SimpleNamespace(Camera=FakeCam, PixelFormat=types.SimpleNamespace(BGR="BGR"))
+    monkeypatch.setitem(sys.modules, "pyvirtualcam", fake_mod)
+    monkeypatch.setattr(config, "MIRROR", config.VIRTUAL_CAM_MIRROR)
+
+    vcam = virtual_cam.VirtualCamera()
+    assert vcam.start(64, 48)
+    frame = np.zeros((48, 64, 3), np.uint8)
+    frame[:, :] = (10, 20, 30)  # B=10, G=20, R=30
+    assert vcam.send(frame)
+    assert sent[-1][0] == "BGR"
+    assert tuple(sent[-1][1][0, 0]) == (10, 20, 30)
+    vcam.close()
+
+    # fmt kabul etmeyen sürücü/yedekte RGB'ye düşer
+    class LegacyCam(FakeCam):
+        def __init__(self, width, height, fps):
+            super().__init__(width, height, fps, fmt=None)
+
+    monkeypatch.setitem(sys.modules, "pyvirtualcam",
+                        types.SimpleNamespace(Camera=LegacyCam, PixelFormat=types.SimpleNamespace(BGR="BGR")))
+    vcam2 = virtual_cam.VirtualCamera()
+    assert vcam2.start(64, 48)
+    assert vcam2.send(frame)
+    assert sent[-1][0] is None
+    assert tuple(sent[-1][1][0, 0]) == (30, 20, 10)  # RGB'ye çevrildi
+    vcam2.close()
+
+
+# --- Faz 2 mimari değişmezleri: saf domain paketi ve CommandRegistry ----------------------------
+
+def test_gestures_package_has_no_ui_or_cv_imports():
+    """gestures/ saf alan katmanıdır: cv2, mediapipe, hud, regionbar, colorwheel import etmez."""
+    import ast
+    from pathlib import Path
+
+    forbidden = {"cv2", "mediapipe", "hud", "regionbar", "colorwheel"}
+    gestures_dir = Path(main.__file__).resolve().parent / "gestures"
+    files = list(gestures_dir.glob("*.py"))
+    assert len(files) >= 5
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = {node.module.split(".")[0]}
+            else:
+                continue
+            assert not (names & forbidden), f"{path.name} yasaklı modül import ediyor: {names & forbidden}"
+
+
+def test_command_registry_isolates_orb_and_lighting_modes():
+    """CommandRegistry 'any' tuşlarını her iki modda, 'orb'/'lighting' tuşlarını yalnızca kendi modunda çalıştırır."""
+    from commands import CommandRegistry
+
+    seen = []
+    reg = CommandRegistry()
+    reg.register("tT", lambda: seen.append("toggle"))
+    reg.register("lL", lambda: seen.append("orb_grip"), mode="orb")
+    reg.register("lL", lambda: seen.append("light_lock"), mode="lighting")
+    reg.register("zZ", lambda: seen.append("delete"), mode="lighting")
+
+    assert reg.dispatch(ord("l"), orb_mode=False)
+    assert reg.dispatch(ord("z"), orb_mode=False)
+    assert not reg.dispatch(ord("z"), orb_mode=True)
+    assert reg.dispatch(ord("l"), orb_mode=True)
+    assert reg.dispatch(ord("T"), orb_mode=True)
+    assert seen == ["light_lock", "delete", "orb_grip", "toggle"]

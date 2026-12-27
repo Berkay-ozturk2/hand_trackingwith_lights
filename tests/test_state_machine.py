@@ -12,7 +12,7 @@ def check_state(state):
     assert 0.0 <= state.dimmer <= 1.0
     for value in (state.hover_progress, state.toolbar_progress, state.framing_progress,
                   state.hold_progress, state.clear_progress, state.three_progress,
-                  state.lantern_ring_progress, state.flap_intensity):
+                  state.lantern_ring_progress):
         assert 0.0 <= value <= 1.0
     assert state.hold_label.isascii()  # HUD yazıları ASCII olmalı (cv2.putText)
     assert state.orb_status.isascii()

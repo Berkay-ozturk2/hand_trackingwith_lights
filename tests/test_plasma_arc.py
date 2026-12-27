@@ -7,7 +7,7 @@ import hud
 import main
 from audio import AudioState
 from detector import ControlState, Gesture, GestureStateMachine, HandState
-from effects import ButterflyParticleSystem, LightOrbSystem, OrbState, PlasmaArcSystem
+from effects import LightOrbSystem, OrbState, PlasmaArcSystem
 from lighting import VirtualLightingEngine
 from test_shortcut_bar import Windows, run_main
 
@@ -189,7 +189,7 @@ def scene(orb, arc, hands, control=None):
     lights, engine = [], VirtualLightingEngine()
     real = engine.apply
     engine.apply = lambda *args: (lights.append(args[4]), real(*args))[1]
-    output = main.render_scene(engine, orb, ButterflyParticleSystem(), np.full((H, W, 3), 60, np.uint8),
+    output = main.render_scene(engine, orb, np.full((H, W, 3), 60, np.uint8),
                                control or ControlState(orb_mode=True), hands, DT, plasma=arc)
     return output, lights[0]
 

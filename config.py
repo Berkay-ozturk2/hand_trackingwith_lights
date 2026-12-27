@@ -225,11 +225,18 @@ OK_SIGN_UPRIGHT_COS = 0.70  # OK: bu parmakların yönü avuç eksenine en az bu
 OK_SIGN_PAIR_GUARD = 1.5  # iki el en son görüldükten sonra bu süre boyunca OK silmesi kapalı
 OK_SIGN_HOLD_SECONDS = 0.7  # OK'i bu kadar tutmak seçili bölgeyi siler (Z tuşu gibi)
 VICTORY_PAIR_HOLD_SECONDS = 0.6  # iki elle zafer: bölge atmosferini hepsine eşitler
+# Kelebek pozu (yalnızca ORB_PASS)
 BUTTERFLY_THUMB_MAX = 0.30  # iki başparmak ucu arası / ortalama el boyu
 BUTTERFLY_PALM_MIN_CROSS = 0.20  # avuç içi kameraya dönük sayılması için en az |çarpım| (kenardan görünmesin)
-FLAP_DEADZONE = 0.4  # el boyu/sn; altı landmark titremesi sayılır
-FLAP_SPEED_MAX = 2.5  # el boyu/sn; bu hızda kanat çırpma yoğunluğu 1.0
-EMA_FLAP = 0.35
+
+# Parmak şıklatma (detector.HandTrackBook, ORB_PASS'te kelebekleri kristale ayırır); oranlar el boyuna göredir
+SNAP_CONTACT_MAX = 0.38  # başparmak ucu 4 - orta parmak ucu 12 bundan yakınsa temas
+SNAP_CONTACT_SECONDS = 0.03  # temas en az bu kadar (iki algılama) sürmeli: yumruğa kapanan elde parmaklar tek kare yan yana geçer
+SNAP_RELEASE_DELTA = 0.30  # temastan sonra 4-12 mesafesindeki en az açılma
+SNAP_MIDDLE_DROP = 0.22  # orta parmağın avuca doğru en az kıvrılması (uzanma oranındaki düşüş)
+SNAP_MIDDLE_MOVED = 0.10  # orta parmak zaten kapalıysa bile en az bu kadar hareket etmeli (yalnız başparmak açılınca tetiklenmez)
+SNAP_WINDOW_SECONDS = 0.32  # temastan şıklatma darbesine en uzun süre
+SNAP_COOLDOWN_SECONDS = 0.65  # aynı elin iki şıklatması arasında en az süre
 
 # Dimmer güvenliği: işaret parmağıyla bölgeye giderken parlaklık oynamasın
 DIMMER_ENGAGE_DELTA = 0.30  # başparmak-işaret oranı bu pencerede bu kadar değişirse dimmer açılır
@@ -237,28 +244,37 @@ DIMMER_ENGAGE_WINDOW = 0.5  # saniye
 DIMMER_IDLE_DELTA = 0.06  # oran bu kadardan az oynarsa ...
 DIMMER_IDLE_SECONDS = 1.0  # ... bu süre boyunca dimmer yeniden kilitlenir
 
-# Kelebek efekti (effects/butterfly.py)
-BUTTERFLY_RATE_MIN = 8.0  # saniyede üretim; kanat çırpma arttıkça MAX'a çıkar
-BUTTERFLY_RATE_MAX = 14.0
-BUTTERFLY_MAX_COUNT = 45
-BUTTERFLY_LIFE = (2.5, 3.5)  # saniye
-BUTTERFLY_FADE_IN = 0.25
-BUTTERFLY_FADE_OUT = 0.7
-BUTTERFLY_SIZE = (13 * UI_SCALE, 22 * UI_SCALE)  # yarım kanat açıklığı, piksel
-BUTTERFLY_RISE = (45 * UI_SCALE, 100 * UI_SCALE)  # yukarı süzülme hızı, piksel/sn
-BUTTERFLY_SWAY = (14 * UI_SCALE, 38 * UI_SCALE)  # sağa-sola salınım genliği, piksel
-BUTTERFLY_SWAY_HZ = (0.8, 1.8)
-BUTTERFLY_FLAP_HZ = (6.0, 9.0)
-BUTTERFLY_THEME_SHARE = 0.45  # kelebeklerin seçili ışık rengini alma olasılığı
-# Diğerleri (B, G, R): turuncu, camgöbeği, altın
-BUTTERFLY_PALETTE = ((20, 120, 255), (220, 220, 40), (30, 190, 255))
+# Kristal kelebekler (effects/butterfly.py, ORB_PASS)
+ORB_BUTTERFLY_HOLD_SECONDS = 0.20  # poz bu kadar sürünce kelebekler (ve parçacıklar) çıkmaya başlar
+ORB_BUTTERFLY_MAX_COUNT = 16
+ORB_BUTTERFLY_RATE = 7.0  # poz sürerken saniyede doğan kelebek
+ORB_BUTTERFLY_SIZE = (24 * UI_SCALE, 38 * UI_SCALE)  # yarım kanat açıklığı, piksel
+ORB_BUTTERFLY_FADE_IN = 0.25  # belirme süresi, sn; sonrasında kaybolmazlar
+ORB_BUTTERFLY_CRUISE = (70 * UI_SCALE, 135 * UI_SCALE)  # süzülme hızı aralığı, piksel/sn
+ORB_BUTTERFLY_MIN_SPEED = 45 * UI_SCALE
+ORB_BUTTERFLY_MAX_SPEED = 240 * UI_SCALE  # doğuş hızı da budur
+ORB_BUTTERFLY_MARGIN = 130 * UI_SCALE  # kenara bu kadar yaklaşınca içeri dönmeye başlar
+ORB_BUTTERFLY_TURN = 3.5  # kenarda en hızlı dönüş, rad/sn
+ORB_BUTTERFLY_SEPARATION = 110 * UI_SCALE  # bundan yakın kelebekler birbirini iter
+ORB_BUTTERFLY_PUSH = 260 * UI_SCALE  # ayrışma ve kenar itkisi, piksel/sn^2
+ORB_BUTTERFLY_FLAP_SPEED = (7.0, 11.0)  # kanat fazının hızı, rad/sn
+ORB_BUTTERFLY_TILT = 0.50  # uçuş yönüne en çok yatma, rad
+ORB_BUTTERFLY_FACET_GAIN = 0.62  # fasetlerin eklemeli parlaklığı
+ORB_BUTTERFLY_LIGHT_THIN = 0.65  # sürü kadraja yayılınca çevre ışığının azalma oranı
+ORB_BUTTERFLY_FIST_GRACE = 0.6  # şıklatan el yumruk gibi kapanır: bu süre FIST kristalleri toplamaz
+
+# Diğer parçacık temaları (effects/particles.py): kelebek pozunda, P ile seçiliyken
+PARTICLE_RATE = 11.0  # saniyede üretim
+PARTICLE_MAX_COUNT = 45
+PARTICLE_FADE_IN = 0.25
+PARTICLE_FADE_OUT = 0.7
 
 
 @dataclass(frozen=True)
 class ParticleStyle:
-    """Kelebek dışındaki parçacık temalarının ayarları; ikililer (en az, en çok) aralığıdır."""
+    """Parçacık temalarının ayarları; ikililer (en az, en çok) aralığıdır."""
 
-    rate: float  # kelebek üretim hızının katı
+    rate: float  # PARTICLE_RATE'in katı
     life: tuple  # saniye
     size: tuple  # sprite yarıçapı, piksel
     rise: tuple  # yukarı hız, piksel/sn; negatif: aşağı
@@ -269,7 +285,7 @@ class ParticleStyle:
     palette: tuple  # (B, G, R) renkler
 
 
-PARTICLE_THEMES = ("BUTTERFLY", "FIREFLY", "EMBERS", "SNOW")  # P tuşunun sırası; HUD için ASCII
+PARTICLE_THEMES = ("BUTTERFLY", "FIREFLY", "EMBERS", "SNOW")  # P tuşunun sırası; HUD için ASCII. BUTTERFLY: kristal kelebekler
 PARTICLE_STYLES = {
     "FIREFLY": ParticleStyle(
         1.0, (3.0, 4.5), (13 * UI_SCALE, 22 * UI_SCALE), (8 * UI_SCALE, 34 * UI_SCALE),
@@ -450,6 +466,7 @@ CRYSTAL_DUST_SIZE = (1.5, 4)  # toz noktası boyu, piksel
 CRYSTAL_FG_COUNT = 5  # ön plan bulanık kristal
 CRYSTAL_FG_SIZE = (14, 24)  # ön plan kristal boyu, piksel
 CRYSTAL_FG_TETHER = 240  # ön plan parçalarının serbest sürüde sürü merkezine en çok uzaklığı (paralaks zarfı), piksel
+CRYSTAL_SHATTER_CARRY = 0.6  # kelebekten kopan parçaların taşıdığı uçuş hızı oranı
 CRYSTAL_DUST_DIVISOR = 1.8  # toz boyu -> 1/4 katman yarıçapı bölücüsü (küçük: daha iri, seçilir bokeh)
 CRYSTAL_DUST_BOOST = 2.2  # 1/4 katmanda küçük toz noktalarının parlaklık telafisi (üst sınır)
 CRYSTAL_DUST_CORES = 6  # net katmanda parlak çekirdek alan en yakın toz sayısı

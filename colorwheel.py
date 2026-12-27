@@ -1,27 +1,21 @@
 """RGB renk tekeri: açı -> Hue, merkezden uzaklık -> Saturation.
 
-Hue 0 (kırmızı) sağdadır ve ekranda saat yönünün tersine artar.
+Hue 0 (kırmızı) sağdadır ve ekranda saat yönünün tersine artar. Saf renk seçimi
+gestures.geometry.pick_wheel_color üzerinden sunulur; bu modül yalnızca çizim görselini üretir.
 """
 
-import colorsys
-import math
 from functools import lru_cache
 
 import cv2
 import numpy as np
 
 import config
+from gestures.geometry import pick_wheel_color
 
 
 def pick(dx, dy, radius=config.WHEEL_RADIUS):
     """Merkeze göre (dx, dy) noktasının (R, G, B) rengi; tekerlek dışında None."""
-    distance = math.hypot(dx, dy)
-    if distance > radius:
-        return None
-    hue = math.atan2(-dy, dx) / (2 * math.pi) % 1.0
-    low = config.WHEEL_MIN_SATURATION
-    saturation = low + (1.0 - low) * distance / radius
-    return tuple(round(value * 255) for value in colorsys.hsv_to_rgb(hue, saturation, 1.0))
+    return pick_wheel_color(dx, dy, radius)
 
 
 @lru_cache(maxsize=2)

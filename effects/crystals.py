@@ -15,6 +15,10 @@ _FACETS = {
     6: ([[0, 1, 2], [0, 2, 3, 4], [0, 4, 5]],),
 }
 _LIGHT_DIR = np.array([-0.55, -0.835], np.float32)  # ışığın geldiği yön (sol-üst)
+_LIGHT_X, _LIGHT_Y = float(_LIGHT_DIR[0]), float(_LIGHT_DIR[1])
+_V_NEXT = np.array((1, 2, 3, 4, 5, 0), np.intp)
+_GLINT_X = np.array(((-1, 0), (1, 0)), np.int32)
+_GLINT_Y = np.array(((0, -1), (0, 1)), np.int32)
 
 
 def _shard(rng, m):
@@ -69,7 +73,41 @@ class CrystalSwarm:
                 self._fac_owner.append(i)
                 self._fac_idx.append(np.array(idx))
         self._fac_owner = np.array(self._fac_owner)
+        self._fac_v = np.zeros((len(self._fac_owner), 4), np.intp)
+        self._fac_nv = np.array([len(idx) for idx in self._fac_idx], np.intp)
+        for fi, idx in enumerate(self._fac_idx):
+            self._fac_v[fi, :len(idx)] = idx
+            self._fac_v[fi, len(idx):] = idx[0]
+        self._fac_flat = (self._fac_owner[:, None] * 6 + self._fac_v).astype(np.intp)
         self._fac_phase = rng.uniform(0, TAU, (len(self._fac_owner), 3)).astype(np.float32)
+        self._fac_p0 = np.ascontiguousarray(self._fac_phase[:, 0])
+        self._shape_x = np.ascontiguousarray(self.shape[..., 0])
+        self._shape_y = np.ascontiguousarray(self.shape[..., 1])
+        # Birim uzayda dışa bakan kenar normalleri ve kenar uzunlukları (specular çizim için sabit).
+        self._edge_nx = np.zeros((n, 6), np.float32)
+        self._edge_ny = np.zeros((n, 6), np.float32)
+        self._edge_len = np.zeros((n, 6), np.float32)
+        for i in range(n):
+            pts = self.shape[i]
+            nxt = pts[_V_NEXT]
+            d = nxt - pts
+            ln = np.hypot(d[:, 0], d[:, 1])
+            valid = ln > 1e-5
+            nx = np.zeros(6, np.float32)
+            ny = np.zeros(6, np.float32)
+            nx[valid] = d[valid, 1] / ln[valid]
+            ny[valid] = -d[valid, 0] / ln[valid]
+            mid = 0.5 * (pts + nxt)
+            flip = (mid[:, 0] * nx + mid[:, 1] * ny) < 0
+            nx[flip] = -nx[flip]
+            ny[flip] = -ny[flip]
+            self._edge_nx[i] = nx
+            self._edge_ny[i] = ny
+            self._edge_len[i] = ln
+        self._w8 = np.empty((n, 6, 2), np.int32)
+        self._w8_prim = np.empty((n, 6, 2), np.int32)
+        self._w8_sec = np.empty((n, 6, 2), np.int32)
+        self._off8 = np.empty((n, 1, 2), np.int32)
         self._chroma_phase = rng.uniform(0, TAU, n).astype(np.float32)
         self._glint_phase = rng.uniform(0, TAU, n).astype(np.float32)
         self._glint_vertex = (rng.integers(0, 6, n) % self.nv)
@@ -95,6 +133,9 @@ class CrystalSwarm:
             self.f_shape[i, :len(pts)] = pts
             self.f_shape[i, len(pts):] = pts[0]
         self.f_nv = np.array([4 + (i % 2) for i in range(f)])
+        self._f_shape_x = np.ascontiguousarray(self.f_shape[..., 0])
+        self._f_shape_y = np.ascontiguousarray(self.f_shape[..., 1])
+        self._fg_pts = np.empty((f, 5, 2), np.int32)
         self.f_pos = np.zeros((f, 2), np.float32)
         self.f_vel = np.zeros((f, 2), np.float32)
         self.f_drift = (rng.uniform(-1, 1, (f, 2)) * np.array([150.0, 90.0]) * s).astype(np.float32)
@@ -126,7 +167,10 @@ class CrystalSwarm:
         self._dirv = np.array([0.0, -1.0], np.float32)
         self._bend = np.zeros(2, np.float32)
         self._rib_phase = 0.0
-        self._layer_buf = None  # tam çözünürlük katmanı için yeniden kullanılan tampon
+        self._layer_buf = None  # tam çözünürlük katmanı için yeniden kullanılan bitişik (1B) tampon
+        self._small_buf = None  # 1/4 veya 1/6 ölçekli yumuşak katman tamponu
+        self._small_blur_buf = None  # bulanıklaştırılmış yumuşak katman tamponu
+        self._ribbon_cache = {}  # M -> önceden hesaplanmış hortum şerit tabloları ve tamponları
         self._coarse = False  # ışıma katmanı 1/6 ölçekte mi (yalnızca uzun köprü)
         self._bridge = 0.0   # 0 = genişleyen huni, 1 = genişleyip daralan köprü
         self._two = 0.0      # iki el kilidi (0..1, yumuşak)
@@ -143,6 +187,7 @@ class CrystalSwarm:
         self._gather_to = (0.0, 0.0)
         self._launch = 0.0
         self._dlaunch = 0.0
+        self._fg_slack = 0.0  # shatter_from: uzakta doğan ön plan parçalarına geçici ek zarf, piksel
         self._cool = 0.0
         self._time = 0.0
 
@@ -160,6 +205,15 @@ class CrystalSwarm:
         return self.theme_name
 
     @property
+    def palette(self):
+        """Yumuşatılmış (primary, secondary, accent, specular) renkleri; kelebekler de bunu kullanır."""
+        return self._pal
+
+    def advance_palette(self, dt):
+        """Palet, seçili temaya yumuşakça geçer."""
+        self._pal += (self._theme_target() - self._pal) * (1.0 - math.exp(-config.CRYSTAL_THEME_EMA * dt))
+
+    @property
     def light_color(self):
         """Çevre aydınlatmasının rengi: yumuşatılmış paletten (BGR)."""
         p = self._pal
@@ -174,26 +228,41 @@ class CrystalSwarm:
         self._vscale[:] = 1.0
         self._vbright[:] = 1.0
         self.active = self.gathering = self.gather_done = False
-        self._launch = self._dlaunch = self._cool = 0.0
+        self._launch = self._dlaunch = self._cool = self._fg_slack = 0.0
 
     def burst(self, origin, color=None):
         """Topun merkezinden radyal patlama; toz ve ön plan parçaları aynı hız alanıyla savrulur."""
+        self.shatter_from([origin])
+
+    def shatter_from(self, origins, velocities=None):
+        """Bütün parçaları (K, 2) kaynak noktalarına dengeli dağıtıp her birinden radyal patlatır.
+
+        velocities: kaynakların (K, 2) uçuş hızı; parçalar bunun CRYSTAL_SHATTER_CARRY kadarını taşır.
+        """
         lo, hi = config.ORB_CRYSTAL_BURST_SPEED
-        o = np.asarray(origin, np.float32)
+        o = np.asarray(origins, np.float32).reshape(-1, 2)
+        carry = np.zeros_like(o) if velocities is None else (
+            np.asarray(velocities, np.float32).reshape(-1, 2) * config.CRYSTAL_SHATTER_CARRY)
         s = config.UI_SCALE
+        own = np.arange(self.n) % len(o)
         theta = self._rng.uniform(0, TAU, self.n)
         speed = self._rng.uniform(lo, hi, self.n) * s
-        self.pos[:] = o + np.stack([np.cos(theta), np.sin(theta)], 1) * 6.0
-        self.vel[:] = np.stack([np.cos(theta) * speed, np.sin(theta) * speed], 1)
+        self.pos[:] = o[own] + np.stack([np.cos(theta), np.sin(theta)], 1) * 6.0
+        self.vel[:] = np.stack([np.cos(theta) * speed, np.sin(theta) * speed], 1) + carry[own]
         m = len(self.d_pos)
+        own = np.arange(m) % len(o)
         td = self._rng.uniform(0, TAU, m)
         sd = self._rng.uniform(lo, hi, m) * s * (0.6 + 0.6 * self.d_depth)
-        self.d_pos[:] = o
-        self.d_vel[:] = np.stack([np.cos(td) * sd, np.sin(td) * sd], 1)
-        tf = self._rng.uniform(0, TAU, len(self.f_pos))
-        sf = self._rng.uniform(lo, hi, len(self.f_pos)) * s * 1.1
-        self.f_pos[:] = o
-        self.f_vel[:] = np.stack([np.cos(tf) * sf, np.sin(tf) * sf], 1)
+        self.d_pos[:] = o[own]
+        self.d_vel[:] = np.stack([np.cos(td) * sd, np.sin(td) * sd], 1) + carry[own]
+        f = len(self.f_pos)
+        own = np.arange(f) * len(o) // f if len(o) > f else np.arange(f) % len(o)  # az sayıda parça sürüye yayılır
+        tf = self._rng.uniform(0, TAU, f)
+        sf = self._rng.uniform(lo, hi, f) * s * 1.1
+        self.f_pos[:] = o[own]
+        self.f_vel[:] = np.stack([np.cos(tf) * sf, np.sin(tf) * sf], 1) + carry[own]
+        away = np.sqrt(((self.f_pos - self.pos.mean(axis=0)) ** 2).sum(1)).max()
+        self._fg_slack = max(float(away) - config.CRYSTAL_FG_TETHER * s, 0.0)
         self.tornado = False
         self.active, self.gathering, self.gather_done = True, False, False
         self._launch = 0.35  # patlama sırasında yay çekimi zayıf: önce saçılır
@@ -391,6 +460,7 @@ class CrystalSwarm:
             self.f_angle += self.f_spin * dt
             return
         self._dlaunch = max(self._dlaunch - dt, 0.0)
+        self._fg_slack *= math.exp(-dt / 0.35)
         wob = 0.65 + 0.35 * np.sin(self._time * 0.9 + self.d_phase)
         target = anchor + self.d_off * wob[:, None]
         k = 7.0 * (0.12 if self._dlaunch > 0.0 else 1.0)
@@ -418,7 +488,7 @@ class CrystalSwarm:
             radial = (self.f_vel[out] * unit).sum(1, keepdims=True)
             self.f_vel[out] -= unit * np.maximum(radial, 0.0) * (1.0 - math.exp(-6.0 * dt))
             self.f_drift[out] -= unit * np.maximum((self.f_drift[out] * unit).sum(1, keepdims=True), 0.0)
-            hard = tether * 1.25  # sert sınır: ROI hiçbir koşulda zarfın çok dışına taşmaz
+            hard = tether * 1.25 + self._fg_slack  # sert sınır: ROI hiçbir koşulda zarfın çok dışına taşmaz
             self.f_pos[out] = anchor + unit * np.minimum(dist[out], hard)[:, None]
         for axis, limit in ((0, w), (1, h)):
             low, high = self.f_pos[:, axis] < 0, self.f_pos[:, axis] > limit
@@ -438,7 +508,7 @@ class CrystalSwarm:
             return
         dt = min(max(dt, 0.0), 0.1)
         self._time += dt
-        self._pal += (self._theme_target() - self._pal) * (1.0 - math.exp(-config.CRYSTAL_THEME_EMA * dt))
+        self.advance_palette(dt)
         if self.tornado and not self.gathering:
             self._update_tornado(dt, target, frame_size, bass, new_beat, hand_vel, top_point)
             return
@@ -520,44 +590,82 @@ class CrystalSwarm:
         self.angle += self.spin * (1.0 + np.minimum(v / 600.0, 3.0)) * dt
         self._update_extras(dt, self.pos.mean(axis=0), frame_size, False)
 
-    def _draw_ribbons(self, small, offs, scale, gain, P, S, A):
+    def _ribbon_table(self, K, M):
+        """Hortum şeritlerinin sabit örnekleme tabloları ve yeniden kullanılan çizim tamponları."""
+        key = (K, M)
+        table = self._ribbon_cache.get(key)
+        if table is None:
+            cfg = config
+            h = np.linspace(0.02, 0.98, M + 1, dtype=np.float32)
+            table = (
+                h,
+                (h ** 1.5).astype(np.float32),
+                (0.35 * np.sin(np.pi * h)).astype(np.float32),
+                (h ** cfg.ORB_VORTEX_EXPONENT).astype(np.float32),
+                (np.sin(np.pi * h) ** 0.85).astype(np.float32),
+                (np.arange(K, dtype=np.float32)[:, None] * (TAU / K)
+                 + cfg.ORB_VORTEX_RIBBON_TWIST * h[None, :]).astype(np.float32),
+                np.empty((K, M + 1, 2), np.int32),
+                np.empty((K, M, 2, 2), np.int32),
+            )
+            self._ribbon_cache[key] = table
+        return table
+
+    def _draw_ribbons(self, small, ox, oy, scale, gain, P, S, A):
         """Aktif temanın primary/secondary renkleriyle aşağıdan yukarı dönen sarmal şeritler ve taban halkası
-        (1/4 ölçekli katmanda; mevcut tek GaussianBlur yumuşatır)."""
+        (1/4 veya 1/6 ölçekli katmanda; mevcut tek GaussianBlur yumuşatır)."""
         cfg = config
         K, M = cfg.ORB_VORTEX_RIBBONS, (22 if scale <= 4 else 16)
-        h = np.linspace(0.02, 0.98, M + 1).astype(np.float32)
-        r = self._vortex_radius(h) * self._pulse
-        ph = self._rib_phase + np.arange(K, dtype=np.float32)[:, None] * (TAU / K)
-        th = ph + cfg.ORB_VORTEX_RIBBON_TWIST * h[None, :]            # (K, M+1)
-        z = np.sin(th)
-        off = (r[None, :] * np.cos(th)).reshape(-1)
-        dy = (cfg.ORB_VORTEX_TILT_Y * r[None, :] * z).reshape(-1)
-        pts = self._axis_points(np.tile(h, K), off, dy).reshape(K, M + 1, 2)
-        p8 = np.round((pts - offs) / scale * 8.0).astype(np.int32)
-        segs = np.stack([p8[:, :-1], p8[:, 1:]], 2).reshape(-1, 2, 2)
-        kk = np.repeat(np.arange(K), M)
-        zm = ((z[:, :-1] + z[:, 1:]) * 0.5).reshape(-1)
-        boost = 1.0 + (0.8 if self._wave_t is not None else 0.0)
+        h, h_pow, h_sin, h_exp, h_br, th_base, p8, segs = self._ribbon_table(K, M)
+        r_cone = cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_R_TOP - cfg.ORB_VORTEX_R_BOT) * h_exp
+        if self._bridge < 1e-3:
+            r = r_cone * self._pulse
+        else:
+            r_bridge = cfg.ORB_VORTEX_R_BOT + (cfg.ORB_VORTEX_BRIDGE_R_MID - cfg.ORB_VORTEX_R_BOT) * h_br
+            r = ((1.0 - self._bridge) * r_cone + self._bridge * r_bridge) * self._pulse
+        th = self._rib_phase + th_base
+        cth = np.cos(th)
+        sth = np.sin(th)
+        dx, dy_dir = float(self._dirv[0]), float(self._dirv[1])
+        px, py = -dy_dir, dx
+        env = (1.0 - self._two) * h_pow + self._two * h_sin
+        cx = float(self._anchor[0]) - ox + dx * (self._len * h) + float(self._bend[0]) * env
+        cy = float(self._anchor[1]) - oy + dy_dir * (self._len * h) + float(self._bend[1]) * env
+        off = r[None, :] * cth
+        depth = (cfg.ORB_VORTEX_TILT_Y * r)[None, :] * sth
+        ksc = 8.0 / scale
+        p8[..., 0] = (cx[None, :] + px * off - dx * depth) * ksc
+        p8[..., 1] = (cy[None, :] + py * off - dy_dir * depth) * ksc
+        segs[:, :, 0] = p8[:, :-1]
+        segs[:, :, 1] = p8[:, 1:]
+        zm = sth[:, :-1] + sth[:, 1:]
+        boost = (1.8 if self._wave_t is not None else 1.0) * gain * 1.1
+        polylines = cv2.polylines
         for ci, col in ((0, P), (1, S)):
-            for front, dim in ((False, 0.5), (True, 1.0)):
-                sel = (kk % 2 == ci) & ((zm >= 0) == front)
-                if sel.any():
-                    cv2.polylines(small, list(segs[sel]), False,
-                                  np.clip(col * gain * dim * boost * 1.1, 0, 255).tolist(), 1, cv2.LINE_AA, 3)
+            s_ci = segs[ci::2]
+            z_ci = zm[ci::2] >= 0
+            back = s_ci[~z_ci]
+            if len(back):
+                polylines(small, back, False, np.minimum(col * (boost * 0.5), 255.0).tolist(), 1, cv2.LINE_8, 3)
+            front = s_ci[z_ci]
+            if len(front):
+                polylines(small, front, False, np.minimum(col * boost, 255.0).tolist(), 1, cv2.LINE_8, 3)
         # Taban: küçük dönen halka (3 yay)
-        rr = cfg.ORB_VORTEX_R_BOT * cfg.ORB_VORTEX_RING_RADIUS * self._pulse / scale
+        inv_scale = 1.0 / scale
+        rr = cfg.ORB_VORTEX_R_BOT * cfg.ORB_VORTEX_RING_RADIUS * self._pulse * inv_scale
         ax = (max(int(rr), 2), max(int(rr * cfg.ORB_VORTEX_TILT_Y * 2.5), 1))
         a0 = math.degrees(self._rib_phase * 1.3)
-        rot = math.degrees(math.atan2(float(self._dirv[0]), -float(self._dirv[1])))  # halka eksene dik
-        rings = [(self._anchor, 1.0, 1.0)]
-        if self._bridge > 0.2:  # hedef avuçta sönümlenen eşleşik karşılama halkası (ters yönde döner)
-            rings.append((self._end_point(), self._bridge, -1.0))
+        rot = math.degrees(math.atan2(dx, -dy_dir))  # halka eksene dik
+        rings = ((self._anchor, 1.0, 1.0), (self._end_point(), self._bridge, -1.0)) if self._bridge > 0.2 else (
+            (self._anchor, 1.0, 1.0),)
         for pt, k_ring, sgn in rings:
-            c = ((pt - offs) / scale).astype(np.int32)
+            cx_i = int((float(pt[0]) - ox) * inv_scale)
+            cy_i = int((float(pt[1]) - oy) * inv_scale)
+            kg = gain * 1.2 * k_ring
             for j, col in enumerate((P, S, A)):
                 aa = sgn * a0 + 120 * j
-                cv2.ellipse(small, (int(c[0]), int(c[1])), ax, rot, aa, aa + 80,
-                            np.clip(col * gain * 1.2 * k_ring, 0, 255).tolist(), 1, cv2.LINE_AA)
+                cv2.ellipse(small, (cx_i, cy_i), ax, rot, aa, aa + 80,
+                            np.minimum(col * kg, 255.0).tolist(), 1, cv2.LINE_8)
 
     # ---- Çizim ----
 
@@ -572,162 +680,222 @@ class CrystalSwarm:
             return
         s = config.UI_SCALE
         pos = self.d_pos[near]
-        center = self.pos.mean(axis=0)
-        dist = np.sqrt(((pos - center) ** 2).sum(1))
+        d = pos - self.pos.mean(axis=0)
+        dist = np.hypot(d[:, 0], d[:, 1])
         fade = self._smooth((dist - 18.0 * s) / (70.0 * s)) * self.d_depth[near] * d_br[near]
-        cols = np.clip(dust_cols[self.d_col[near]] * (config.CRYSTAL_DUST_CORE_GAIN * fade)[:, None], 0, 255)
-        p8 = np.round((pos - offs) * 8.0).astype(np.int32).tolist()
-        rad = np.maximum(np.round(self.d_size[near] * d_sc[near] * 0.55 * 8.0), 8).astype(np.int32).tolist()
-        cols = cols.tolist()
+        cols = np.minimum(dust_cols[self.d_col[near]] * (config.CRYSTAL_DUST_CORE_GAIN * fade)[:, None], 255.0).tolist()
+        p0 = np.round(pos - offs).astype(np.int32).tolist()
+        rad = np.maximum(np.round(self.d_size[near] * d_sc[near] * 0.55), 1).astype(np.int32).tolist()
+        circle = cv2.circle
         for i in range(len(near)):
             if fade[i] > 0.03:
-                cv2.circle(layer, tuple(p8[i]), rad[i], cols[i], -1, cv2.LINE_AA, 3)
+                circle(layer, p0[i], rad[i], cols[i], -1, cv2.LINE_8)
+
+    def _draw_bounds(self, height, width, radius_k):
+        """Sürü, toz, ön plan ve (varsa) hortum şeritlerini kapsayan sıkı kırpılmış ROI."""
+        glow_r = float(self.size.max()) * config.ORB_CRYSTAL_GLOW * radius_k
+        margin = glow_r * 1.6 + 8.0
+        fm = float(self.f_size.max()) * 1.4 + 8.0
+        p_x, p_y = self.pos[:, 0], self.pos[:, 1]
+        d_x, d_y = self.d_pos[:, 0], self.d_pos[:, 1]
+        f_x, f_y = self.f_pos[:, 0], self.f_pos[:, 1]
+        fx_min, fx_max = float(f_x.min()), float(f_x.max())
+        fy_min, fy_max = float(f_y.min()), float(f_y.max())
+        mn_x = min(float(p_x.min()), float(d_x.min()), fx_min)
+        mx_x = max(float(p_x.max()), float(d_x.max()), fx_max)
+        mn_y = min(float(p_y.min()), float(d_y.min()), fy_min)
+        mx_y = max(float(p_y.max()), float(d_y.max()), fy_max)
+        if self.tornado:
+            # Sarmal şeritlerin en dış noktalarını doğrudan ekle (allp'yi ikinci kez yarıçapla şişirme).
+            end = self._end_point()
+            ax, ay = float(self._anchor[0]), float(self._anchor[1])
+            ex, ey = float(end[0]), float(end[1])
+            px, py = -float(self._dirv[1]), float(self._dirv[0])
+            r_mid = max(config.ORB_VORTEX_R_TOP * (1.0 - self._bridge),
+                        config.ORB_VORTEX_BRIDGE_R_MID * self._bridge) * self._pulse
+            mx_mid, my_mid = 0.5 * (ax + ex), 0.5 * (ay + ey)
+            rx, ry = abs(px) * r_mid, abs(py) * r_mid
+            mn_x = min(mn_x, ax, ex, mx_mid - rx)
+            mx_x = max(mx_x, ax, ex, mx_mid + rx)
+            mn_y = min(mn_y, ay, ey, my_mid - ry)
+            mx_y = max(mx_y, ay, ey, my_mid + ry)
+        x1 = max(int(min(mn_x - margin, fx_min - fm)), 0)
+        y1 = max(int(min(mn_y - margin, fy_min - fm)), 0)
+        x2 = min(int(max(mx_x + margin, fx_max + fm)) + 1, width)
+        y2 = min(int(max(mx_y + margin, fy_max + fm)) + 1, height)
+        return x1, y1, x2, y2
+
+    def _draw_soft_layer(self, x1, y1, x2, y2, ox, oy, offs, gain, bass, radius_k, pal, scales, brights):
+        """Katman 1 (1/4 veya 1/6 ölçek): parlama, bokeh tozu, ön plan bulanık parçalar ve hortum şeritleri."""
+        P, S, A, SP = pal
+        c_sc, d_sc, f_sc = scales
+        c_br, d_br, f_br = brights
+        self._coarse = self.tornado and self._bridge > (0.3 if self._coarse else 0.6)
+        scale = 6 if self._coarse else 4
+        inv_scale = 1.0 / scale
+        sw, sh = (x2 - x1) // scale + 1, (y2 - y1) // scale + 1
+        sneed = sh * sw * 3
+        sbuf = self._small_buf
+        if sbuf is None or sbuf.size < sneed:
+            cap = max(sneed, 320 * 180 * 3)
+            sbuf = self._small_buf = np.empty(cap, np.uint8)
+            self._small_blur_buf = np.empty(cap, np.uint8)
+        small = sbuf[:sneed].reshape(sh, sw, 3)
+        small.fill(0)
+        circle = cv2.circle
+        glow_tones = np.stack([0.55 * P + 114.75, S, 0.7 * A + 76.5], 0) * (gain * 0.26)
+        gt = (glow_tones[self.tint] * c_br[:, None]).tolist()
+        q = ((self.pos - offs) * inv_scale).astype(np.int32).tolist()
+        rads = np.maximum(2, (self.size * c_sc * (config.ORB_CRYSTAL_GLOW * radius_k * inv_scale))).astype(
+            np.int32).tolist()
+        for pt, r, col in zip(q, rads, gt):
+            circle(small, pt, r, col, -1)
+        dust_cols = np.stack([P, S, A, SP], 0) * (gain * 1.3)
+        dq = ((self.d_pos - offs) * inv_scale).astype(np.int32).tolist()
+        d_rad = self.d_size * d_sc * ((1.0 + 0.5 * bass) / config.CRYSTAL_DUST_DIVISOR * (4.0 * inv_scale))
+        dr = np.maximum(1, np.round(d_rad)).astype(np.int32)
+        boost = np.clip(config.CRYSTAL_DUST_BOOST / (dr + 0.6), 1.0, config.CRYSTAL_DUST_BOOST)
+        dc = np.minimum(dust_cols[self.d_col] * (d_br * boost)[:, None], 255.0).tolist()
+        for pt, r, col in zip(dq, dr.tolist(), dc):
+            circle(small, pt, r, col, -1)
+        # Ön plan bulanık parçalar: toplu fillPoly + polylines (5 parça, sabit 5 köşeye doldurulmuş).
+        ca, sa = np.cos(self.f_angle)[:, None], np.sin(self.f_angle)[:, None]
+        k8 = 8.0 * inv_scale
+        fscale = (self.f_size * f_sc * k8)[:, None]
+        fx = self._f_shape_x * fscale
+        fy = self._f_shape_y * fscale
+        fpts = self._fg_pts
+        fpts[..., 0] = (self.f_pos[:, 0:1] - ox) * k8 + fx * ca - fy * sa
+        fpts[..., 1] = (self.f_pos[:, 1:2] - oy) * k8 + fx * sa + fy * ca
+        fb = float(f_br.mean()) if self.tornado else 1.0
+        fill_a = np.minimum((0.45 * gain * fb) * (0.6 * P + 0.4 * S), 255.0).tolist()
+        fill_b = np.minimum((0.45 * gain * fb) * (0.6 * S + 0.4 * A), 255.0).tolist()
+        cv2.fillPoly(small, fpts[0::2], fill_a, cv2.LINE_8, 3)
+        if len(fpts) > 1:
+            cv2.fillPoly(small, fpts[1::2], fill_b, cv2.LINE_8, 3)
+        cv2.polylines(small, fpts + 8, True, np.minimum(P * (gain * 0.9 * fb), 255.0).tolist(), 1, cv2.LINE_8, 3)
+        cv2.polylines(small, fpts - 8, True, np.minimum(S * (gain * 0.9 * fb), 255.0).tolist(), 1, cv2.LINE_8, 3)
+        if self.tornado and config.ORB_VORTEX_RIBBONS > 0:
+            self._draw_ribbons(small, ox, oy, scale, gain, P, S, A)
+        ksize, sigma = ((5, 5), 1.3) if self._coarse else ((7, 7), 1.6)
+        small = cv2.GaussianBlur(small, ksize, sigma, dst=self._small_blur_buf[:sneed].reshape(sh, sw, 3))
+        lw, lh = x2 - x1, y2 - y1
+        need = lh * lw * 3
+        buf = self._layer_buf
+        if buf is None or buf.size < need:
+            buf = self._layer_buf = np.empty(max(need, 640 * 360 * 3), np.uint8)
+        layer = cv2.resize(small, (lw, lh), dst=buf[:need].reshape(lh, lw, 3), interpolation=cv2.INTER_LINEAR)
+        self._draw_dust_cores(layer, offs, dust_cols, d_sc, d_br)
+        return layer
+
+    def _draw_sharp_layer(self, layer, ox, oy, gain, spec_gain, chroma, hue, bass, beat,
+                          treb, lively, pal, c_sc):
+        """Katman 2 (tam çözünürlük): fasetler, kromatik kenarlar, specular çizgiler ve parıltılar."""
+        P, S, A, SP = pal
+        nn = self.n
+        ca, sa = np.cos(self.angle), np.sin(self.angle)
+        size_sc = self.size * c_sc
+        scale8 = (size_sc * 8.0)[:, None]
+        sx = self._shape_x * scale8
+        sy = self._shape_y * scale8
+        ca_c, sa_c = ca[:, None], sa[:, None]
+        w8 = self._w8
+        w8[..., 0] = (self.pos[:, 0:1] - ox) * 8.0 + sx * ca_c - sy * sa_c
+        w8[..., 1] = (self.pos[:, 1:2] - oy) * 8.0 + sx * sa_c + sy * ca_c
+        w8_flat = w8.reshape(-1, 2)
+        # Fasetleri 3 palet kovasına ayırıp toplu fillPoly ile çiz (1B düz indeks: tek kopya).
+        dom = np.floor((self.angle[self._fac_owner] + self._fac_p0 + hue) * (3.0 / TAU) + 0.5).astype(np.int32) % 3
+        fgain = gain * config.CRYSTAL_FACET_GAIN * 0.68
+        fill_poly = cv2.fillPoly
+        front = self._vfront[:nn]
+        fac_flat = self._fac_flat
+        if self.tornado:
+            fac_front = front[self._fac_owner]
+            back_sel = np.flatnonzero(~fac_front)
+            if back_sel.size:
+                fill_poly(layer, w8_flat[fac_flat[back_sel]],
+                          np.minimum((0.5 * P + 0.5 * S) * (fgain * 0.58), 255.0).tolist(), cv2.LINE_8, 3)
+            for b, tone in ((0, P), (1, S), (2, A)):
+                sel = np.flatnonzero(fac_front & (dom == b))
+                if sel.size:
+                    fill_poly(layer, w8_flat[fac_flat[sel]], np.minimum(tone * fgain, 255.0).tolist(), cv2.LINE_8, 3)
+        else:
+            for b, tone in ((0, P), (1, S), (2, A)):
+                sel = np.flatnonzero(dom == b)
+                if sel.size:
+                    fill_poly(layer, w8_flat[fac_flat[sel]], np.minimum(tone * fgain, 255.0).tolist(), cv2.LINE_8, 3)
+
+        # Kromatik kenar: shape zaten 6 köşeye doldurulmuş -> yerinde toplama/çıkarma ile doğrudan 3B polylines.
+        cp = chroma * 8.0
+        c_ang = self.angle * 0.5 + self._chroma_phase
+        off8 = self._off8
+        off8[:, 0, 0] = np.cos(c_ang) * cp
+        off8[:, 0, 1] = np.sin(c_ang) * cp
+        w8_prim = np.add(w8, off8, out=self._w8_prim)
+        w8_sec = np.subtract(w8, off8, out=self._w8_sec)
+        polylines = cv2.polylines
+        edge_groups = ((~front, 0.62), (front, 1.0)) if self.tornado else ((None, 1.0),)
+        for grp, dim in edge_groups:
+            p_arr = w8_prim if grp is None else w8_prim[grp]
+            if len(p_arr) == 0:
+                continue
+            s_arr = w8_sec if grp is None else w8_sec[grp]
+            polylines(layer, s_arr, True, np.minimum(S * (gain * dim), 255.0).tolist(), 1, cv2.LINE_8, 3)
+            polylines(layer, p_arr, True, np.minimum(P * (gain * dim), 255.0).tolist(), 1, cv2.LINE_8, 3)
+
+        # Işığa bakan kenarlar: önceden hesaplı yerel dış normallerle sıfır roll/sqrt specular çizim.
+        loc_lx = _LIGHT_X * ca + _LIGHT_Y * sa
+        loc_ly = -_LIGHT_X * sa + _LIGHT_Y * ca
+        dot = self._edge_nx * loc_lx[:, None] + self._edge_ny * loc_ly[:, None]
+        facing = (dot > 0.5) & (self._edge_len * size_sc[:, None] > 2.0)
+        for grp, dim in edge_groups:
+            a_idx, b_idx = np.nonzero(facing if grp is None else (facing & grp[:, None]))
+            if len(a_idx):
+                segs = np.empty((len(a_idx), 2, 2), np.int32)
+                segs[:, 0] = w8[a_idx, b_idx]
+                segs[:, 1] = w8[a_idx, _V_NEXT[b_idx]]
+                polylines(layer, segs, False, np.minimum(SP * (spec_gain * dim), 255.0).tolist(),
+                          1, cv2.LINE_8, 3)
+        # Açıya bağlı mikro iç parıltı (glint): tek toplu polylines çağrısı.
+        thr = 0.9 - 0.2 * min(bass + beat + treb * lively, 1.0)
+        glint = np.cos(self.angle * 3.0 + self._glint_phase)
+        gi = np.flatnonzero(glint > thr)
+        if gi.size:
+            centers = w8[gi, self._glint_vertex[gi]][:, None, :]
+            arms = ((3.0 + 5.0 * (glint[gi] - thr) / (1.0 - thr + 1e-6) * spec_gain) * 8.0).astype(
+                np.int32)[:, None, None]
+            horiz = centers + arms * _GLINT_X
+            vert = centers + arms * _GLINT_Y
+            polylines(layer, np.concatenate((horiz, vert), axis=0), False,
+                      np.minimum(SP * spec_gain, 255.0).tolist(), 1, cv2.LINE_8, 3)
 
     def draw(self, frame, color=None, k=1.0, audio=None):
         """Üç katmanlı holografik cam çizimi. `color` yalnızca eski imza uyumu içindir (palet temadan gelir)."""
         if not self.active or k < 0.02:
             return
-        bass = audio.bass if (audio is not None and audio.available) else 0.0
-        beat = 0.45 if (audio is not None and audio.available and audio.beat) else 0.0
         live = audio is not None and audio.available
+        bass = audio.bass if live else 0.0
+        beat = 0.45 if (live and audio.beat) else 0.0
         mid = audio.mid if live else 0.0
         treb = audio.treble if live else 0.0
         lively = 1.5 if self.lively else 1.0
-        hue = config.AUDIO_CRYSTAL_SHIFT * mid * lively  # mid: fasetler arası renk kayması
+        hue = config.AUDIO_CRYSTAL_SHIFT * mid * lively
         gain = min(k * (1.0 + 0.8 * bass + beat), 1.6)
         spec_gain = min(k * (1.0 + 1.1 * bass + 1.2 * beat + config.AUDIO_CRYSTAL_GLINT * treb * lively), 2.0)
         chroma = config.CRYSTAL_CHROMA_PX * config.UI_SCALE * (1.0 + 1.2 * bass + beat)
         radius_k = 1.0 + 0.5 * bass + beat * 0.4
         height, width = frame.shape[:2]
-        pal = self._pal
-        P, S, A, SP = pal[0], pal[1], pal[2], pal[3]
-        nn, mm = self.n, len(self.d_pos)
-        c_sc, d_sc, f_sc = self._vscale[:nn], self._vscale[nn:nn + mm], self._vscale[nn + mm:]
-        c_br, d_br, f_br = self._vbright[:nn], self._vbright[nn:nn + mm], self._vbright[nn + mm:]
-
-        # --- ROI: sürü + toz + ön plan ---
-        glow_r = float(self.size.max()) * config.ORB_CRYSTAL_GLOW * radius_k
-        margin = glow_r * 1.6 + 8
-        if self.tornado:  # sarmal şeritler çeperde: yarıçap kadar ek pay
-            margin = max(margin, max(config.ORB_VORTEX_R_TOP, config.ORB_VORTEX_BRIDGE_R_MID * self._bridge) * self._pulse + 10)
-        fm = float(self.f_size.max()) * 1.4 + 8
-        allp = np.concatenate([self.pos, self.d_pos, self.f_pos] + ([self._anchor[None, :], self._end_point()[None, :]] if self.tornado else []), 0)
-        mn, mx = allp.min(axis=0), allp.max(axis=0)
-        x1 = max(int(min(mn[0] - margin, self.pos[:, 0].min() - margin, self.f_pos[:, 0].min() - fm)), 0)
-        y1 = max(int(min(mn[1] - margin, self.pos[:, 1].min() - margin, self.f_pos[:, 1].min() - fm)), 0)
-        x2 = min(int(max(mx[0] + margin, self.f_pos[:, 0].max() + fm)) + 1, width)
-        y2 = min(int(max(mx[1] + margin, self.f_pos[:, 1].max() + fm)) + 1, height)
+        x1, y1, x2, y2 = self._draw_bounds(height, width, radius_k)
         if x2 - x1 < 8 or y2 - y1 < 8:
             return
         ox, oy = float(x1), float(y1)
-        roi = frame[y1:y2, x1:x2]
-
-        # --- Katman 1 (1/4 ölçek): parlama + arka plan bokeh tozu + ön plan bulanık kristaller ---
-        # Uzun köprüde ROI büyür: katman 1/6'ya iner. Histerezis eşikte gidip gelmeyi (titremeyi) önler.
-        self._coarse = self.tornado and self._bridge > (0.3 if self._coarse else 0.6)
-        scale = 6 if self._coarse else 4
-        sw, sh = (x2 - x1) // scale + 1, (y2 - y1) // scale + 1
-        small = np.zeros((sh, sw, 3), np.uint8)
         offs = np.array([ox, oy], np.float32)
-        glow_tones = np.stack([0.55 * P + 0.45 * 255.0, S, 0.7 * A + 0.3 * 255.0], 0) * (gain * 0.26)
-        gt = (glow_tones[self.tint] * c_br[:, None]).tolist()
-        q = ((self.pos - offs) / scale).astype(np.int32).tolist()
-        rads = np.maximum(2, (self.size * c_sc * config.ORB_CRYSTAL_GLOW * radius_k / scale)).astype(np.int32).tolist()
-        for i in range(self.n):
-            cv2.circle(small, tuple(q[i]), rads[i], gt[i], -1)
-        dust_cols = np.stack([P, S, A, SP], 0) * (gain * 1.3)
-        dq = ((self.d_pos - offs) / scale).astype(np.int32).tolist()
-        # 1/4 ölçekte yarıçap: eski /2.4 bölücüsü çoğu tozu 1 px'e indirip blur'da kaybediyordu
-        d_rad = self.d_size * d_sc * (1.0 + 0.5 * bass) / config.CRYSTAL_DUST_DIVISOR * (4.0 / scale)
-        dr = np.maximum(1, np.round(d_rad)).astype(np.int32)
-        # Küçük noktalar blur'da enerjisini yayıp silikleşir: yarıçapı küçük olan daha parlak çizilir
-        # (blur maliyeti aynı kalır). Kazanç sınırlı tutulur, üst üste binen tozlar beyaza patlamasın.
-        boost = np.clip(config.CRYSTAL_DUST_BOOST / (dr + 0.6), 1.0, config.CRYSTAL_DUST_BOOST)
-        dust_rgb = dust_cols[self.d_col] * (d_br * boost)[:, None]
-        dc = np.clip(dust_rgb, 0, 255).tolist()
-        dr = dr.tolist()
-        for i in range(len(dq)):
-            cv2.circle(small, tuple(dq[i]), dr[i], dc[i], -1)
-        # Ön plan: dolgu + zıt yönlü iki renkli kenar (1/4 ölçekte 1 px = 4 px kayma)
-        ca, sa = np.cos(self.f_angle), np.sin(self.f_angle)
-        fx = self.f_shape[..., 0] * (self.f_size * f_sc)[:, None]
-        fy = self.f_shape[..., 1] * (self.f_size * f_sc)[:, None]
-        fwx = self.f_pos[:, 0:1] + fx * ca[:, None] - fy * sa[:, None]
-        fwy = self.f_pos[:, 1:2] + fx * sa[:, None] + fy * ca[:, None]
-        fpts = np.round((np.stack([fwx, fwy], -1) - offs) / scale * 8.0).astype(np.int32)
-        fill_a, fill_b = (0.45 * gain * (0.6 * P + 0.4 * S)).tolist(), (0.45 * gain * (0.6 * S + 0.4 * A)).tolist()
-        for i in range(len(fpts)):
-            poly = fpts[i, :int(self.f_nv[i])]
-            b = float(f_br[i])
-            cv2.fillConvexPoly(small, poly, [v * b for v in (fill_a if i % 2 == 0 else fill_b)], cv2.LINE_AA, 3)
-            cv2.polylines(small, [poly + 8], True, (P * gain * 0.9 * b).tolist(), 1, cv2.LINE_AA, 3)
-            cv2.polylines(small, [poly - 8], True, (S * gain * 0.9 * b).tolist(), 1, cv2.LINE_AA, 3)
-        if self.tornado and config.ORB_VORTEX_RIBBONS > 0:
-            self._draw_ribbons(small, offs, scale, gain, P, S, A)
-        small = cv2.GaussianBlur(small, (7, 7), 1.6)
-        lw, lh = x2 - x1, y2 - y1
-        buf = self._layer_buf
-        if buf is None or buf.shape[0] < lh or buf.shape[1] < lw:  # yalnızca büyür: kare başına ayırma yok
-            old_h, old_w = buf.shape[:2] if buf is not None else (360, 640)
-            buf = self._layer_buf = np.empty((max(lh, old_h), max(lw, old_w), 3), np.uint8)
-        layer = cv2.resize(small, (lw, lh), dst=buf[:lh, :lw], interpolation=cv2.INTER_LINEAR)
-        self._draw_dust_cores(layer, offs, dust_cols, d_sc, d_br)
-
-        # --- Katman 2 (tam çözünürlük): net kırık cam parçaları ---
-        ca, sa = np.cos(self.angle), np.sin(self.angle)
-        sx = self.shape[..., 0] * (self.size * c_sc)[:, None]
-        sy = self.shape[..., 1] * (self.size * c_sc)[:, None]
-        wx = self.pos[:, 0:1] + sx * ca[:, None] - sy * sa[:, None] - ox
-        wy = self.pos[:, 1:2] + sx * sa[:, None] + sy * ca[:, None] - oy
-        world = np.stack([wx, wy], -1)                      # (n, 6, 2)
-        w8 = np.round(world * 8.0).astype(np.int32)        # 3 bit kesirli (alt piksel) koordinat
-        # Faset renkleri: dönüş açısına göre primary <-> secondary <-> accent karışımı ve parlaklık
-        ang = self.angle[self._fac_owner]
-        ph = self._fac_phase
-        t = (0.5 + 0.5 * np.cos(ang + ph[:, 0] + hue))[:, None]
-        u = (0.5 + 0.5 * np.sin(ang * 1.7 + ph[:, 1] + hue))[:, None]
-        bright = (0.35 + 0.6 * (0.5 + 0.5 * np.cos(ang * 2.0 + ph[:, 2])))[:, None]
-        fcol = ((P * (1 - t) + S * t) * (1 - 0.5 * u) + A * (0.5 * u)) * (bright * gain * config.CRYSTAL_FACET_GAIN * c_br[self._fac_owner][:, None])
-        fcol = np.clip(fcol, 0, 255).tolist()
-        for f in np.argsort(self._z[:nn][self._fac_owner], kind="stable").tolist():  # arka yüz önce, ön yüz üstte
-            i = self._fac_owner[f]
-            cv2.fillConvexPoly(layer, w8[i][self._fac_idx[f]], fcol[f], cv2.LINE_AA, 3)
-        # Kromatik kenar: zıt yönlere kaydırılmış primary / secondary konturlar
-        cp = chroma * 8.0
-        dirs = np.stack([np.cos(self.angle * 0.5 + self._chroma_phase),
-                         np.sin(self.angle * 0.5 + self._chroma_phase)], 1)
-        off8 = np.round(dirs * cp).astype(np.int32)
-        nv = self.nv
-        front = self._vfront[:nn]
-        for grp, dim in ((~front, 0.62), (front, 1.0)):  # arka yüzdekiler soluk, ön yüzdekiler tam parlak
-            ids = np.nonzero(grp)[0].tolist()
-            if not ids:
-                continue
-            prim = [w8[i, :nv[i]] + off8[i] for i in ids]
-            sec = [w8[i, :nv[i]] - off8[i] for i in ids]
-            cv2.polylines(layer, sec, True, np.clip(S * gain * dim, 0, 255).tolist(), 1, cv2.LINE_AA, 3)
-            cv2.polylines(layer, prim, True, np.clip(P * gain * dim, 0, 255).tolist(), 1, cv2.LINE_AA, 3)
-        # Işığa bakan kenarlar: parlak beyaz specular çizgi
-        nxt = np.roll(world, -1, axis=1)
-        d = nxt - world
-        ln = np.sqrt((d ** 2).sum(-1)) + 1e-6
-        nrm = np.stack([d[..., 1], -d[..., 0]], -1) / ln[..., None]
-        mid_pt = (world + nxt) * 0.5 - (self.pos - offs)[:, None, :]
-        nrm = np.where(((mid_pt * nrm).sum(-1) < 0)[..., None], -nrm, nrm)
-        facing = ((nrm @ _LIGHT_DIR) > 0.5) & (ln > 2.0)
-        w8n = np.roll(w8, -1, axis=1)
-        for grp, dim in ((~front, 0.62), (front, 1.0)):
-            a_idx, b_idx = np.nonzero(facing & grp[:, None])
-            if len(a_idx):
-                segs = np.stack([w8[a_idx, b_idx], w8n[a_idx, b_idx]], 1)
-                cv2.polylines(layer, list(segs), False, np.clip(SP * spec_gain * dim, 0, 255).tolist(), 1, cv2.LINE_AA, 3)
-        spec_c = np.clip(SP * spec_gain, 0, 255).tolist()
-        # Açıya bağlı mikro iç parıltı (glint): bas vuruşunda daha sık
-        thr = 0.9 - 0.2 * min(bass + beat + treb * lively, 1.0)
-        glint = np.cos(self.angle * 3.0 + self._glint_phase)
-        for i in np.nonzero(glint > thr)[0]:
-            gx, gy = w8[i, self._glint_vertex[i]]
-            arm = int((3.0 + 5.0 * (glint[i] - thr) / (1.0 - thr + 1e-6) * spec_gain) * 8)
-            cv2.line(layer, (gx - arm, gy), (gx + arm, gy), spec_c, 1, cv2.LINE_AA, 3)
-            cv2.line(layer, (gx, gy - arm), (gx, gy + arm), spec_c, 1, cv2.LINE_AA, 3)
+        nn, mm = self.n, len(self.d_pos)
+        scales = (self._vscale[:nn], self._vscale[nn:nn + mm], self._vscale[nn + mm:])
+        brights = (self._vbright[:nn], self._vbright[nn:nn + mm], self._vbright[nn + mm:])
+        pal = (self._pal[0], self._pal[1], self._pal[2], self._pal[3])
+        layer = self._draw_soft_layer(x1, y1, x2, y2, ox, oy, offs, gain, bass, radius_k, pal, scales, brights)
+        self._draw_sharp_layer(layer, ox, oy, gain, spec_gain, chroma, hue, bass, beat,
+                               treb, lively, pal, scales[0])
+        roi = frame[y1:y2, x1:x2]
         cv2.add(roi, layer, dst=roi)

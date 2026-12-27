@@ -1,17 +1,22 @@
-"""Işık Paslaşma (Light Orb Pass) topu: durumlar, fizik, portal ve kuyruk."""
+"""Işık Paslaşma (Light Orb Pass) topu: durumlar, fizik, portal, kuyruk ve kelebek/kristal geçişleri."""
 
 import math
 from collections import deque
 from enum import Enum
+from itertools import combinations
 
 import cv2
 import numpy as np
 
 import config
-from detector import OPEN_POSES, Gesture
+from detector import OPEN_POSES, THUMB_TIP, Gesture, is_butterfly
 
+from .butterfly import CrystalButterflyFlock
 from .common import TAU, _bake_glow, theme_color
 from .crystals import CrystalSwarm
+from .particles import ParticleSystem
+
+_FINGERTIPS = (8, 12, 16, 20)
 
 
 class OrbState(Enum):
@@ -20,6 +25,7 @@ class OrbState(Enum):
     FLYING = "FLYING"  # serbest uçuşta
     SWARM = "SWARM"  # kristallere ayrılmış (CRYSTAL_SWARM)
     TORNADO = "TORNADO"  # elin üzerinde dönen konik sarmal (CRYSTAL_TORNADO)
+    BUTTERFLIES = "BUTTERFLIES"  # kadrajda dolaşan kristal kelebekler; şıklatınca SWARM
 
 
 def _segment_distance(point, start, end):
@@ -92,6 +98,7 @@ class LightOrbSystem:
         self.crystals = CrystalSwarm()
         self._victory_time = 0.0
         self._swarm_fist = 0.0
+        self._fist_block = 0.0  # şıklatmadan sonra bu ana kadar FIST toplamaz
         self._vortex_time = 0.0
         self._vortex_hand = None
         self._gather_hand = None
@@ -100,6 +107,11 @@ class LightOrbSystem:
         self._audio_live = False
         self._audio_cool = 0.0
         self._audio_beat_id = None
+        # Kelebek pozu: BUTTERFLY temasında kristal kelebekler, diğer temalarda parçacıklar çıkar
+        self.butterflies = CrystalButterflyFlock()
+        self.particles = ParticleSystem()  # P tuşunun teması da burada tutulur
+        self._pose_time = 0.0
+        self._pose_block = False  # X sonrası poz bırakılana kadar yeniden doğma yok
 
     # ---- Durum ----
 
@@ -109,9 +121,9 @@ class LightOrbSystem:
         return self.state is OrbState.HELD and (self._fist_grip or self.manual_grip)
 
     def clear(self):
-        """X: topu söndürür; el açılıp kapanmadan yeniden doğmaz."""
+        """X: topu, kristalleri ve kelebekleri siler; el açılıp kapanmadan yeniden doğmaz."""
         self._to_off()
-        self._wait_release = True
+        self._wait_release = self._pose_block = True
 
     def toggle_grip(self):
         """L: elde tutulan topu kilitler/çözer; top elde değilse bir şey yapmaz."""
@@ -148,8 +160,8 @@ class LightOrbSystem:
             self.cycle_color(from_nearest=True)
 
     def cycle_color(self, from_nearest=False):
-        """C: top rengini (SWARM'da kristal prizma temasını) sıradakine geçirir."""
-        if self.is_crystal:
+        """C: top rengini (kristallerde ve kelebeklerde prizma temasını) sıradakine geçirir."""
+        if self.is_crystal or self.is_butterflies:
             self.crystals.cycle_theme()
             return self.crystals.theme_index
         n = len(config.ORB_COLORS)
@@ -189,6 +201,9 @@ class LightOrbSystem:
         self._blocked.clear()
         self._fist_grip = self.manual_grip = False
         self.crystals.clear()
+        self.butterflies.clear()
+        self.particles.clear()
+        self._pose_time = 0.0
         self._victory_time = self._swarm_fist = self._vortex_time = 0.0
         self._gather_hand = self._vortex_hand = None
 
@@ -205,6 +220,10 @@ class LightOrbSystem:
         return self.state in (OrbState.SWARM, OrbState.TORNADO)
 
     @property
+    def is_butterflies(self):
+        return self.state is OrbState.BUTTERFLIES
+
+    @property
     def status(self):
         """HUD kapsülü yazısı (ASCII)."""
         if not self.enabled:
@@ -215,6 +234,8 @@ class LightOrbSystem:
             return "ORB PASS: CRYSTAL_TORNADO"
         if self.is_swarm:
             return "ORB PASS: CRYSTALS"
+        if self.is_butterflies:
+            return "ORB PASS: BUTTERFLIES"
         if self.is_portal:
             return f"ORB PASS: PORTAL_{self.state.value}"
         return "ORB PASS" if self.state is OrbState.OFF else f"ORB PASS: {self.state.value}"
@@ -224,11 +245,14 @@ class LightOrbSystem:
         """Çevre aydınlatması için (x, y, (B, G, R), yoğunluk); top yoksa None."""
         if self.intensity < 0.02:
             return None
-        if self.is_crystal:
+        if self.is_crystal or self.is_butterflies:
             # Çevre ışığı kütle merkezini izler; yayılım arttıkça geniş çekirdeğe geçer.
-            spread = min(self.crystals.spread / config.ORB_CRYSTAL_SPREAD_FULL, 1.0)
-            return (self.pos[0], self.pos[1], self.crystals.light_color,
-                    self.intensity * config.ORB_CRYSTAL_LIGHT, spread, 0.0)
+            group = self.crystals if self.is_crystal else self.butterflies
+            spread = min(group.spread / config.ORB_CRYSTAL_SPREAD_FULL, 1.0)
+            strength = self.intensity * config.ORB_CRYSTAL_LIGHT
+            if self.is_butterflies:  # dağılan sürünün boş ortasında parlak leke kalmasın
+                strength *= 1.0 - config.ORB_BUTTERFLY_LIGHT_THIN * spread
+            return self.pos[0], self.pos[1], self.crystals.light_color, strength, spread, 0.0
         pulse = 0.0
         if self._portal_k > 0.0:
             pulse = (config.ORB_PORTAL_PULSE_DEPTH * self._portal_k
@@ -251,7 +275,13 @@ class LightOrbSystem:
         self._color += (target - self._color) * (1.0 - math.exp(-dt / tau))
 
         if self.enabled:
-            if self.state is OrbState.OFF:
+            source = self._pose_source(dt, hands)
+            if source is not None and self.particles.theme == "BUTTERFLY" and not self.is_butterflies:
+                self._start_butterflies(source, frame_size)
+            self.particles.update(dt, source)
+            if self.is_butterflies:
+                self._update_butterflies(dt, hands, frame_size, source)
+            elif self.state is OrbState.OFF:
                 self._try_spawn(dt, hands)
             elif self.state is OrbState.HELD:
                 self._update_held(dt, hands)
@@ -402,18 +432,73 @@ class LightOrbSystem:
                 and self._time >= self._throw_ready):
             self._throw(hand.velocity)  # avuç yan dönse, parmak sayısı düşse de hız yeter
 
-    def _start_swarm(self):
-        """HELD/PORTAL_HELD -> SWARM: topun merkezinden halka ve radyal kristal patlaması."""
+    def _drop_orb(self):
+        """Topa ait her şeyi bırakır (portal, kilit, tutan el, kuyruk); durumu çağıran belirler."""
         self.portal = False
         self._portal_k = 0.0
         self._sparks.clear()
         self._portal_charge = self._portal_fist = 0.0
         self.manual_grip = self._fist_grip = False
-        self.crystals.burst(self.pos)
-        self.state, self.holder, self.vel = OrbState.SWARM, None, (0.0, 0.0)
+        self.holder, self.vel = None, (0.0, 0.0)
         self._swarm_fist = self._victory_time = 0.0
         self._gather_hand = None
+
+    def _start_swarm(self):
+        """HELD/PORTAL_HELD -> SWARM: topun merkezinden halka ve radyal kristal patlaması."""
+        self._drop_orb()
+        self.crystals.burst(self.pos)
+        self.state = OrbState.SWARM
         self._ring = [self.pos[0], self.pos[1], 0.0]
+
+    # ---- Kelebekler ----
+
+    def _pose_source(self, dt, hands):
+        """Kelebek pozu yeterince sürdüyse (iki başparmağın ortası, parmak uçları); yoksa None.
+
+        Kristal sürüsü ve hortumda poz yok sayılır: orada iki açık el hortumu yönlendirir.
+        """
+        pair = None if self.is_crystal else next(
+            (pair for pair in combinations(hands, 2) if is_butterfly(pair, [hand.pose for hand in pair])), None)
+        if pair is None:
+            self._pose_time, self._pose_block = 0.0, False
+            return None
+        if self.state is OrbState.OFF:
+            self._open_time, self._wait_release = 0.0, True  # pozun açık elleri top doğurmasın
+        self._pose_time += dt
+        if self._pose_block or self._pose_time < config.ORB_BUTTERFLY_HOLD_SECONDS and not self.is_butterflies:
+            return None
+        x, y = (pair[0].points[THUMB_TIP] + pair[1].points[THUMB_TIP]) / 2
+        return (float(x), float(y)), [tuple(map(float, hand.points[tip])) for hand in pair for tip in _FINGERTIPS]
+
+    def _start_butterflies(self, source, frame_size):
+        """OFF/HELD/FLYING -> BUTTERFLIES: varsa top, başparmakların arasında kelebeklere dönüşür."""
+        self._drop_orb()
+        self._trail.clear()
+        self.butterflies.begin(source, frame_size)
+        self.state, self.pos = OrbState.BUTTERFLIES, source[0]
+        self._ring = [*self.pos, 0.0]
+
+    def _update_butterflies(self, dt, hands, frame_size, source):
+        flock = self.butterflies
+        self.crystals.advance_palette(dt)  # tema ve renk geçişi kristal sürüsüyle ortaktır
+        snapper = next((hand for hand in hands if hand.snapped), None)
+        if snapper is not None:
+            self._shatter_butterflies(snapper)
+            return
+        flock.update(dt, source, frame_size)
+        follow = 1.0 - math.exp(-dt / 0.15)  # yeni doğan kelebek çevre ışığını sıçratmaz
+        self.pos = tuple(p + (c - p) * follow for p, c in zip(self.pos, flock.centroid))
+
+    def _shatter_butterflies(self, hand):
+        """Şıklatma: her kelebek olduğu yerde kristallere ayrılır; gerisi mevcut SWARM zinciridir."""
+        flock = self.butterflies
+        self.crystals.shatter_from(flock.pos[:flock.count], flock.vel[:flock.count])
+        flock.clear()
+        self._drop_orb()
+        self.state = OrbState.SWARM
+        self._vortex_time = 0.0
+        self._fist_block = self._time + config.ORB_BUTTERFLY_FIST_GRACE
+        self._ring = [*hand.center, 0.0]
 
     @staticmethod
     def _guide(hands, holder=None):
@@ -445,6 +530,8 @@ class LightOrbSystem:
                 self._ring = [at[0], at[1], 0.0]
             return
         fist = next((h for h in hands if h.pose is Gesture.FIST and h.hand_id is not None), None)
+        if self._time < self._fist_block:
+            fist = None  # şıklatan el yumruk gibi kapanır: kristaller hemen toplanmasın
         if self.is_tornado:
             self._update_tornado(dt, hands, frame_size, fist)
             return
@@ -581,12 +668,18 @@ class LightOrbSystem:
 
     def draw(self, frame, audio=None):
         """Parlama, kuyruk, çekirdek ve yakalama halkasını uint8 ROI toplamasıyla çizer."""
+        self.particles.draw(frame)
         k = self.intensity
         if k < 0.02:
             return
         color = tuple(float(c) for c in self._color)
         if self.is_crystal:
             self.crystals.draw(frame, color, k, audio)
+            if self._ring is not None:
+                self._draw_ring(frame, color)
+            return
+        if self.is_butterflies:
+            self.butterflies.draw(frame, self.crystals.palette, k, audio, self.crystals.lively)
             if self._ring is not None:
                 self._draw_ring(frame, color)
             return

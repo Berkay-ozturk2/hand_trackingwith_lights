@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=65.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kamera-virtual-lighting"
+version = "0.1.0"
+description = "Real-time webcam virtual lighting and hand-gesture VFX pipeline"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "mediapipe==0.10.21",
+    "opencv-contrib-python==4.11.0.86",
+    "numpy==1.26.4",
+    "pillow==13.0.0",
+    "sounddevice==0.5.6",
+    "pyvirtualcam==0.15.0",
+    "PyAudioWPatch==0.2.12.9; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[project.scripts]
+kamera = "main:main"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 115
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E402"]  # main.py config öncesi cli.apply_environment() çalıştırır (Faz 3'te kalkacak)
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = true

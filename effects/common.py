@@ -21,7 +21,7 @@ def _vivid(bgr):
 
 
 def theme_color(control):
-    """Seçili ışık renginden kelebek rengi (B, G, R); renk belirsizse None (doğal ışık gibi)."""
+    """Seçili ışık renginden canlı efekt rengi (B, G, R); renk belirsizse None (doğal ışık gibi)."""
     region = control.selected
     custom = (region or control).custom_rgb
     if custom is not None:
@@ -50,35 +50,41 @@ def spectrum_of(audio):
                      (audio.bass, audio.mid, audio.treble)).astype(np.float32)
 
 
-def draw_polyline(layer, points, color, thickness):
-    """(N, 2) noktalardan alt piksel hassasiyetli yumuşak çizgi; kalınlık piksel, en az 1."""
+def draw_polyline(layer, points, color, thickness, line_type=cv2.LINE_AA):
+    """(N, 2) noktalardan alt piksel hassasiyetli çizgi; kalınlık piksel, en az 1."""
     points = np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
     cv2.polylines(layer, [points], False, np.clip(color, 0, 255).tolist(),
-                  max(1, round(thickness)), cv2.LINE_AA, _SHIFT)
+                  max(1, round(thickness)), line_type, _SHIFT)
 
 
-def draw_disc(layer, center, radius, color):
+def draw_disc(layer, center, radius, color, line_type=cv2.LINE_AA):
     """Alt piksel hassasiyetli dolu daire."""
     unit = 1 << _SHIFT
     cv2.circle(layer, tuple(int(round(v * unit)) for v in center), max(int(radius * unit), unit),
-               np.clip(color, 0, 255).tolist(), -1, cv2.LINE_AA, _SHIFT)
+               np.clip(color, 0, 255).tolist(), -1, line_type, _SHIFT)
 
 
-def neon_light(sharp, small, sigma, gain, shade):
+def neon_light(sharp, small, sigma, gain, shade, light_dst=None, keep_dst=None):
     """Keskin katman ile küçültülmüş hale katmanından (ışık, zemin payı) üretir; add_light ile eklenir.
 
     Zemin ışığın altında en çok `shade` oranında kısılır: neon parlak duvarda beyaza boğulmaz.
+    Zemin karartma maskesi yumuşak olduğundan küçük katmanda hesaplanıp büyütülür.
     """
-    halo = cv2.GaussianBlur(small, (0, 0), sigma)
-    halo = cv2.resize(halo, sharp.shape[1::-1], interpolation=cv2.INTER_LINEAR)
-    gray = cv2.cvtColor(cv2.max(halo, sharp), cv2.COLOR_BGR2GRAY)
-    keep = cv2.merge([cv2.convertScaleAbs(gray, alpha=-shade, beta=255.0)] * 3)
-    return cv2.addWeighted(sharp, 1.0, halo, gain, 0.0), keep
+    halo_small = cv2.GaussianBlur(small, (0, 0), sigma)
+    size = sharp.shape[1::-1]
+    halo = cv2.resize(halo_small, size, dst=light_dst, interpolation=cv2.INTER_LINEAR)
+    gray_small = cv2.cvtColor(cv2.max(halo_small, small), cv2.COLOR_BGR2GRAY)
+    keep_small = cv2.convertScaleAbs(gray_small, alpha=-shade, beta=255.0)
+    keep_small_bgr = cv2.cvtColor(keep_small, cv2.COLOR_GRAY2BGR)
+    keep = cv2.resize(keep_small_bgr, size, dst=keep_dst, interpolation=cv2.INTER_LINEAR)
+    light = cv2.addWeighted(sharp, 1.0, halo, gain, 0.0, dst=halo)
+    return light, keep
 
 
 def add_light(area, light, keep):
-    """neon_light() katmanını kare parçasına yerinde ekler."""
-    cv2.add(cv2.multiply(area, keep, scale=1.0 / 255.0), light, dst=area)
+    """neon_light() katmanını kare parçasına yerinde (ek bellek ayırmadan) ekler."""
+    cv2.multiply(area, keep, dst=area, scale=1.0 / 255.0)
+    cv2.add(area, light, dst=area)
 
 
 def _bake_glow(radius, profile):

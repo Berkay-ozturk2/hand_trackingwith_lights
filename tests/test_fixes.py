@@ -158,8 +158,6 @@ def test_dead_code_removed():
     assert not hasattr(swarm, "trail")
     assert not hasattr(swarm, "_prev_beat")
     assert not hasattr(swarm, "_t_beat")
-    from effects import ButterflyParticleSystem
-    assert not hasattr(ButterflyParticleSystem, "_fade")
 
 
 # ---------------------------------------------------------------------------------------------

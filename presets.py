@@ -5,11 +5,15 @@ Yalnızca config'e bağlıdır (OpenCV yüklemez); başlatıcı da list_presets 
 """
 
 import json
+import logging
 import math
 import os
 import sys
 
 import config
+from logging_setup import configure_logging
+
+logger = logging.getLogger(__name__)
 
 VERSION = 1
 # Çalışma klasöründen bağımsız: uygulamanın kendi klasöründe
@@ -129,7 +133,8 @@ def load_preset(slot, directory=None):
     except FileNotFoundError:
         return None
     except (OSError, ValueError, RecursionError) as error:
-        print(f"UYARI: preset {slot} okunamadı: {error}")
+        configure_logging()
+        logger.warning("UYARI: preset %s okunamadı: %s", slot, error)
         return None
 
 

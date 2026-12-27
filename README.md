@@ -13,7 +13,7 @@ Kameradan el hareketlerini algılayıp **görüntüdeki** ışık atmosferini de
 - Mikrofona tepki veren ışıklar (seviye, Bas/Mid/Tiz bantları, bas vuruşu)
 - "Işık Paslaşma" (orb) modu: ışık kürelerini atma, tutma, portal
 - Kişinin arkasında kalan ses tepkili hale, yay spektrumu ve tam genişlikte neon dalga
-- İki el kelebek hareketiyle avuçlardan çıkan parçacıklar: kelebek, ateşböceği, köz, kar
+- Işık Paslaşma modunda iki elin kelebek hareketiyle doğan, kadrajda kalıcı dolaşan kristal kelebekler; parmak şıklatınca prizma parçalarına ayrılırlar. Aynı hareket seçilen temaya göre ateşböceği, köz veya kar da çıkarır
 - İki el arasında, mesafeye ve bas vuruşlarına tepki veren plazma arkı; yüzü ve elleri de aydınlatır
 - Işıkla çizim: işaret parmağıyla havada sönen veya kalıcı neon izler
 - MediaPipe landmark kaydı (JSON) ve kayıttan oynatma
@@ -79,19 +79,19 @@ Aktif modun sık kullanılan kısayolları önizlemede kamera görüntüsünün 
 | `O` | Işıkları kapat/aç |
 | `V` | Sanal kamera aç/kapat |
 | `E` | Kişi arkası ses katmanı: kapalı / hale / spektrum / neon dalga (`M` ile sese tepki verir) |
-| `P` | Aydınlatma: parçacık teması: kelebek / ateşböceği / köz / kar (iki el kelebek hareketiyle çıkar) |
+| `P` | Işık Paslaşma: kelebek hareketinin teması: kristal kelebek / ateşböceği / köz / kar |
 | `Q` | İki el arası plazma arkı aç/kapat. Işık Paslaşma'da iki elin kıskacı 0,35 sn tutulunca da açılır, 0,35 sn yumrukla kapanır |
 | `W` | Aydınlatma: ışıkla çizim: kapalı / sönen izler (FADE) / kalıcı izler (HOLD). İşaret parmağı çizer, başka poz kalemi kaldırır; açıkken parmak parlaklığı, renk tekerini ve bölgeleri etkilemez |
 | `F` | Arka plan bulanıklığı: kapalı / hafif / güçlü |
 | `G` | Çift renkli kenar ışığı aç/kapat (açılışta açık) |
 | `T` | Işık Paslaşma modu |
-| `C` | Işık Paslaşma: top rengi / kristal teması |
-| `X` | Işık Paslaşma: topu, plazma arkını ve ekranda kalan ışık çizimlerini kaldır; Aydınlatma: ışıkla çizim açıkken bütün izleri sil |
+| `C` | Işık Paslaşma: top rengi / kristal ve kelebek teması |
+| `X` | Işık Paslaşma: topu, kelebekleri, plazma arkını ve ekranda kalan ışık çizimlerini kaldır; Aydınlatma: ışıkla çizim açıkken bütün izleri sil |
 | `M` | Sese tepkili ışık aç/kapat |
 | `A` | Ses stili (`M` açıkken) |
 | `S` | Ses kaynağı: sistem sesi / mikrofon (`M` açıkken) |
 | `H` | Durum kapsülünü, ses dalgasını ve alt kısayol şeridini gizle |
-| `D` | El iskeleti, poz etiketi ve eşik göstergesi |
+| `D` | El iskeleti, poz etiketi ve eşik göstergesi (parmak şıklatma değerleri dahil) |
 | `K` / `?` | Yardımı (emojili el hareketleri ve tuşlar) ayrı bir pencerede açar/kapatır; pencere taşınabilir ve boyutlandırılabilir, `X` düğmesiyle de kapanır |
 | `B` | Landmark kaydı |
 | `F1`-`F5` | O yuvadaki sahne presetini yükle (`U` ile geri alınır; kilitliyken de çalışır) |
@@ -149,9 +149,10 @@ Dosyalar `presets/slot_1.json` .. `slot_5.json` olarak yerelde kalır ve repoya 
 | `lighting.py` | Sanal ışık motoru |
 | `effects/` | Görsel efektler paketi; `from effects import ...` ile kullanılır |
 | `effects/common.py` | Ortak sabitler ve yardımcılar (tema rengi, neon çizim, parlama sprite'ı) |
-| `effects/butterfly.py` | Parçacık temaları: kelebek, ateşböceği, köz, kar tanesi |
+| `effects/butterfly.py` | Kristal kelebek sürüsü: fasetli prizma kanatlar, kadrajda kalıcı dolaşma |
+| `effects/particles.py` | Parçacık temaları: ateşböceği, köz, kar tanesi (`P`) |
 | `effects/crystals.py` | Kristal sürüsü, hortum ve iki el arası köprü |
-| `effects/orb.py` | Işık Paslaşma topu, portal ve kuyruk |
+| `effects/orb.py` | Işık Paslaşma durumları: top, portal, kuyruk, kelebekler, kristal sürüsü ve hortum arasındaki geçişler |
 | `effects/plasma_arc.py` | İki el arasında titreşen fraktal plazma arkı (`Q`) |
 | `effects/light_paint.py` | Işıkla çizim: işaret parmağıyla havada neon izler (`W`) |
 | `effects/audio_mapper.py` | Sese tepki veren ışık eşlemesi |
@@ -188,6 +189,7 @@ python -m pytest
 | `tests/test_runtime_safety.py` | Top ve çevre ışığının aynı karede olması, kayıt/ses eşzamanlılığı, HUD ve yardım panelinin kareye sığması, aynasız görüntüde avuç yönü |
 | `tests/test_portrait.py` | Çift renkli kenar ışığı, arka plan bulanıklığı, `F`/`G` kısayolları |
 | `tests/test_back_aura.py` | 16 bantlı ses spektrumu, kişi arkası hale/spektrum/dalga (kişiye sızmama, fenerle sönme, vuruş halkası, güvenli durumlar), `E` kısayolu |
+| `tests/test_butterflies.py` | Kristal kelebekler (iki modda poz, kalıcı dolaşma, çizim), parmak şıklatma algılama, şıklatmayla kristal sürüsüne, hortuma ve topa geçiş, çizim süresi (p95 < 2.6 ms) |
 | `tests/test_particles.py` | Parçacık temaları (doğma, çizim, yön, tema geçişi), `P` kısayolu ve bildirimi |
 | `tests/test_plasma_arc.py` | Plazma arkı (iki el koşulu, mesafe, kopma, vuruş çatalları, çevre ışığı), kıskaç/yumruk/`Q`/`X` ile açma kapama, LIGHTING'de bölge çiziminin korunması |
 | `tests/test_region_edit.py` | Eliptik bölge maskesi ve katman güncelleme, kutunun dışındaki beş düğmeli çubuk, ayrı `MOVE` ve `RESIZE` modları, kilitli merkez, elle, fareyle, tekerlekle ve ok tuşlarıyla taşıma, en ve boyu ayrı boyutlandırma, geri alma |

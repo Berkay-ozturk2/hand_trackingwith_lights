@@ -1,4 +1,4 @@
-"""Kamera döngüsü. L: kilit, 0: arka planı düzenle, Tab/1-9: bölge seç, oklar: seçili bölgeyi kaydır, Shift+oklar: genişliğini/yüksekliğini değiştir, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, P: parçacık teması, Q: iki el arası plazma arkı, W: ışıkla çizim, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, F1-F5: sahne preseti yükle, Shift+F1-F5: kaydet, ESC: çıkış."""
+"""Kamera döngüsü. L: kilit, 0: arka planı düzenle, Tab/1-9: bölge seç, oklar: seçili bölgeyi kaydır, Shift+oklar: genişliğini/yüksekliğini değiştir, Z: seçili bölgeyi sil, R: tüm bölgeleri sil, V: sanal kamera, F: arka plan bulanıklığı, G: çift renkli kenar ışığı, E: kişi arkası ses katmanı, P: parçacık teması (Işık Paslaşma), Q: iki el arası plazma arkı, W: ışıkla çizim, H: durum kapsülünü ve alt kısayol şeridini gizle, D: el iskeleti, poz etiketi ve eşik göstergesi, K/?: ayrı yardım penceresi, B: landmark kaydı, F1-F5: sahne preseti yükle, Shift+F1-F5: kaydet, ESC: çıkış."""
 
 import sys
 
@@ -28,7 +28,9 @@ if __name__ == "__main__":
     if not _args.headless:
         enable_dpi_awareness()
 
+import contextlib
 import gc
+import logging
 import os
 import signal
 import threading
@@ -38,13 +40,16 @@ import cv2
 
 import config
 import presets
+from commands import ENTER, ESC, TAB, build_command_registry
+from logging_setup import configure_logging
+
+logger = logging.getLogger(__name__)
 from detector import (AsyncPersonSegmenter, GestureStateMachine, HandTracker,
-                      LatestFrameWorker, PersonSegmenter)
+                      LatestFrameWorker, PersonSegmenter, keep_snaps)
 from recorder import LandmarkRecorder
 from audio import AudioReactiveAnalyzer
 from effects import (AudioLightMapper, AudioWaveVisualizer, BackAuraSystem,
-                     ButterflyParticleSystem, LightOrbSystem, LightPaintSystem, PlasmaArcSystem,
-                     theme_color)
+                     LightOrbSystem, LightPaintSystem, PlasmaArcSystem, theme_color)
 # Bir kısmı burada kullanılmaz; main.draw_hud, main.px gibi erişimler için içe aktarılı tutulur.
 from hud import (FONT, ORB_HINT, append_shortcut_bar, audio_hud_text, draw_audio_debug, draw_audio_meter,
                  draw_color_wheel, draw_debug_block, draw_framing, draw_help, draw_hold,
@@ -60,9 +65,6 @@ gc.set_threshold(30000, 20, 20)
 
 WINDOW = "Virtual Lighting"
 HELP_WINDOW = "Virtual Lighting - Help"
-ESC = 27
-ENTER = 13
-TAB = 9
 PREVIEW_WIDTH = 1280  # açılıştaki pencere genişliği (%100 ekran ölçeğinde); büyütülürse tam çözünürlük görünür
 HELP_SIZE = (520, 560)  # yardım penceresinin açılış boyutu (%100 ekran ölçeğinde)
 
@@ -76,14 +78,15 @@ def open_camera():
     camera.set(cv2.CAP_PROP_FPS, 30)
     # Eski kareler kuyrukta birikmesin.
     if not camera.set(cv2.CAP_PROP_BUFFERSIZE, 1):
-        print("Not: kamera sürücüsü tampon boyutu ayarını desteklemiyor.")
+        logger.info("Not: kamera sürücüsü tampon boyutu ayarını desteklemiyor.")
     if camera.isOpened():
         code = int(camera.get(cv2.CAP_PROP_FOURCC))
         fourcc = "".join(chr((code >> shift) & 0xFF) for shift in (0, 8, 16, 24))
-        print(f"Kamera ayarı: {int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
-              f"{int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
-              f"{fourcc if fourcc.isalnum() else '?'} "
-              f"(istenen {config.FRAME_WIDTH}x{config.FRAME_HEIGHT} MJPG)")
+        logger.info("Kamera ayarı: %dx%d %s (istenen %dx%d MJPG)",
+                    int(camera.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                    int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                    fourcc if fourcc.isalnum() else "?",
+                    config.FRAME_WIDTH, config.FRAME_HEIGHT)
     return camera
 
 
@@ -108,13 +111,13 @@ def fit_frame(frame):
 def report_frame_size(frame):
     height, width = frame.shape[:2]
     if (width, height) == (config.FRAME_WIDTH, config.FRAME_HEIGHT):
-        print(f"Kameradan gelen kare: {width}x{height} (büyütme yok)")
+        logger.info("Kameradan gelen kare: %dx%d (büyütme yok)", width, height)
     elif width < config.FRAME_WIDTH or height < config.FRAME_HEIGHT:
-        print(f"UYARI: kamera {width}x{height} veriyor; çıktı {config.FRAME_WIDTH}x"
-              f"{config.FRAME_HEIGHT} boyutuna büyütülüyor (upscale). Bu gerçek detay eklemez.")
+        logger.warning("UYARI: kamera %dx%d veriyor; çıktı %dx%d boyutuna büyütülüyor (upscale). "
+                       "Bu gerçek detay eklemez.", width, height, config.FRAME_WIDTH, config.FRAME_HEIGHT)
     else:
-        print(f"Kameradan gelen kare: {width}x{height}; {config.FRAME_WIDTH}x"
-              f"{config.FRAME_HEIGHT} boyutuna küçültülüyor")
+        logger.info("Kameradan gelen kare: %dx%d; %dx%d boyutuna küçültülüyor",
+                    width, height, config.FRAME_WIDTH, config.FRAME_HEIGHT)
 
 
 class FrameReader:
@@ -333,15 +336,15 @@ def set_orb_mode(orb, tracker, machine, enabled):
     machine.set_orb_mode(enabled)
 
 
-def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mask=None,
+def render_scene(engine, orb, frame, control, hands, dt, person_mask=None,
                  low_light=0.0, audio_mod=None, audio_state=None, back_aura=None, plasma=None,
                  paint=None):
     """Efekt fiziğini ilerletir, kareyi aydınlatır ve efektleri çizer; temiz (HUD'suz) kareyi döndürür.
 
-    Katman sırası: aydınlatılmış arka plan, kişi arkası katman, kişi, kelebekler, plazma arkı, ışıkla çizim ve top.
+    Katman sırası: aydınlatılmış arka plan, kişi arkası katman, kişi, plazma arkı, ışıkla çizim ve
+    ORB PASS (top, kristaller, kelebekler ve parçacıklar).
     Top ve ark önce güncellenir: çevre ışığı ve kaynağı aynı karede aynı konumdadır.
     """
-    butterflies.update(dt, control)
     orb.update(dt, control, hands, (frame.shape[1], frame.shape[0]))
     control.orb_status = orb.status
     light = orb.light_source
@@ -352,7 +355,6 @@ def render_scene(engine, orb, butterflies, frame, control, hands, dt, person_mas
     if back_aura is not None:
         back_aura.update(dt, control, person_mask, audio_state)
         back_aura.draw(output, person_mask, engine.lantern_level)  # fener odayı karartırken söner
-    butterflies.draw(output)
     if plasma is not None:
         plasma.draw(output)
     if paint is not None:
@@ -372,367 +374,400 @@ def parse_args(argv=None):
     return args
 
 
+class AppController:
+    """Kamera döngüsünün yaşam döngüsünü, alt sistemlerini, önizlemesini ve komutlarını yönetir."""
+
+    def __init__(self, args):
+        self.args = args
+        self.headless = args.headless
+        self.want_vcam = args.virtual_cam or self.headless or config.VIRTUAL_CAM_ENABLED
+        self.stop = threading.Event()
+
+        self.camera = open_camera()
+        if not self.camera.isOpened():
+            self.camera.release()
+            raise SystemExit(f"Camera {config.CAMERA_INDEX} could not be opened.")
+
+        self.tracker = HandTracker()
+        self.segmenter = AsyncPersonSegmenter() if config.SEGMENTATION_ASYNC else PersonSegmenter()
+        self.recorder = LandmarkRecorder()
+        self.tracker.recorder = self.recorder
+        self.help_window = HelpWindow()
+        self.audio = AudioReactiveAnalyzer()
+        self.audio_map = AudioLightMapper()
+        self.audio_wave = AudioWaveVisualizer()
+        self.audio_on = False
+        self.audio_dt_mark = time.perf_counter()
+        self.engine = VirtualLightingEngine()
+        self.machine = GestureStateMachine()
+        self.mouse = RegionMouse(self.machine)
+        self.vcam = VirtualCamera()
+        self.detection = LatestFrameWorker(self.tracker.process, keep_snaps)
+        self.reader = FrameReader(self.camera)
+        self.meter = LowLightMeter()
+        self.orb = LightOrbSystem()
+        self.back_aura = BackAuraSystem()
+        self.plasma = PlasmaArcSystem()
+        self.paint = LightPaintSystem()
+
+        self.hands = []
+        self.show_skeleton = True
+        self.show_hud = True
+        self.fps = 0.0
+        self._was_locked = None
+        self._region_count = 0
+        self._window_shape = None
+        self._low_light_on = False
+        self._previous = self._last_effect = time.perf_counter()
+        set_orb_mode(self.orb, self.tracker, self.machine, args.orb)
+        self._commands = build_command_registry(self)
+
+    # ---- Tercihler, presetler ve komut işleyicileri ----
+
+    def set_audio(self, enabled):
+        if enabled == self.audio_on:
+            return
+        self.audio_on = enabled
+        if enabled:
+            self.audio.start()
+            self.audio_dt_mark = time.perf_counter()
+        else:
+            self.audio.stop()
+
+    def set_preferences(self, particle_theme, audio_enabled, audio_style):
+        """Presetin ControlState dışında kalan tercihleri."""
+        self.orb.particles.set_theme(particle_theme)
+        self.audio_map.set_style(audio_style)
+        self.set_audio(audio_enabled)
+
+    def report_preset(self, slot, result):
+        self.machine.notify(f"PRESET {slot} {result}")
+        logger.info("Preset %s: %s", slot, result)
+
+    def save_slot(self, slot, frame_size):
+        scene = presets.capture_scene(self.machine.state, frame_size, self.orb.particles.theme,
+                                      self.audio_on, self.audio_map.style_name)
+        try:
+            presets.save_preset(slot, scene)
+        except OSError as error:
+            logger.warning("UYARI: preset %s yazılamadı: %s", slot, error)
+            self.report_preset(slot, "SAVE FAILED")
+        else:
+            self.report_preset(slot, "SAVED")
+
+    def load_slot(self, slot, frame_size):
+        scene = presets.load_preset(slot)
+        if scene is None:
+            result = "INVALID" if os.path.exists(presets.preset_path(slot)) else "EMPTY"
+            self.report_preset(slot, result)
+            return
+        before = (self.orb.particles.theme, self.audio_on, self.audio_map.style_name)
+        values = {name: scene[name] for name in ("lights_off", "dimmer", "custom_rgb", "bokeh",
+                                                 "back_aura", "split_rim")}
+        values["mode_index"] = config.MODES.index(presets.mode_named(scene["mode_name"]))
+        self.machine.load_scene(values, presets.scene_regions(scene, frame_size), f"preset{slot}",
+                                lambda: self.set_preferences(*before))
+        self.set_preferences(scene["particle_theme"], scene["audio_on"], scene["audio_style"])
+        self.report_preset(slot, "LOADED")
+
+    def toggle_skeleton(self):
+        self.show_skeleton = not self.show_skeleton
+
+    def toggle_hud(self):
+        self.show_hud = not self.show_hud
+
+    def toggle_help(self):
+        self.help_window.toggle(self.orb.enabled)
+
+    def cycle_back_aura(self):
+        logger.info("Kisi arkasi katman: %s", self.machine.state.cycle_back_aura())
+
+    def toggle_plasma(self):
+        logger.info("Plazma arki: %s", "ACIK" if self.plasma.toggle() else "KAPALI")
+
+    def cycle_bokeh(self):
+        logger.info("Arka plan bulanikligi: %s", self.machine.state.cycle_bokeh())
+
+    def toggle_split_rim(self):
+        self.machine.state.split_rim = not self.machine.state.split_rim
+        logger.info("Cift renkli kenar isigi: %s", "ACIK" if self.machine.state.split_rim else "KAPALI")
+
+    def toggle_audio(self):
+        self.set_audio(not self.audio_on)
+        logger.info("Ses tepkili isik: %s", "ACIK" if self.audio_on else "KAPALI")
+
+    def toggle_audio_source(self):
+        if self.audio_on:
+            logger.info("Ses kaynagi: %s", self.audio.toggle_source())
+            self.audio_dt_mark = time.perf_counter()
+
+    def cycle_audio_style(self):
+        if self.audio_on:
+            logger.info("Ses stili: %s", self.audio_map.cycle_style())
+
+    def toggle_recorder(self):
+        if self.recorder.active:
+            logger.info("Kayıt durduruldu: %s", self.recorder.stop())
+        else:
+            self.recorder.start()
+            logger.info("Kayıt başladı (%.0f sn)", config.RECORD_SECONDS)
+
+    def toggle_orb_mode(self):
+        set_orb_mode(self.orb, self.tracker, self.machine, not self.orb.enabled)
+        logger.info("Mod: %s", "ORB PASS" if self.orb.enabled else "LIGHTING")
+
+    def toggle_vcam(self):
+        self.want_vcam = not self.vcam.active  # açma bir sonraki karede yapılır
+        if not self.want_vcam:
+            self.vcam.close()
+
+    def cycle_particle_theme(self):
+        self.machine.notify(f"PARTICLES: {self.orb.particles.cycle_theme()}")
+
+    def clear_orb_scene(self):
+        self.orb.clear()
+        self.plasma.close()
+        self.paint.clear()  # LIGHTING'de çizilip ekranda kalan izler
+
+    def cycle_paint(self):
+        logger.info("Isikla cizim: %s", self.machine.state.cycle_paint())
+
+    def clear_paint_if_painting(self):
+        if self.machine.state.painting:
+            self.paint.clear()
+
+    def undo_lighting(self):
+        if self.machine.state.painting and self.paint.undo_stroke():
+            self.machine.notify("UNDO STROKE")
+        else:
+            self.machine.undo()
+
+    # ---- Kare işleme adımları ----
+
+    def _ensure_vcam(self, frame):
+        if self.want_vcam and not self.vcam.active:
+            self.want_vcam = self.vcam.start(frame.shape[1], frame.shape[0])
+            if self.want_vcam and self.headless:
+                logger.info("Arka planda çalışıyor. Çıkmak için Ctrl+C.")
+
+    def _update_low_light(self, frame):
+        low_light = self.meter.update(frame)
+        self.tracker.low_light_factor = low_light
+        if (low_light > config.LOW_LIGHT_ON) != self._low_light_on and (
+            low_light > config.LOW_LIGHT_ON or low_light < config.LOW_LIGHT_OFF
+        ):
+            self._low_light_on = low_light > config.LOW_LIGHT_ON
+            logger.info("Düşük ışık modu: %s (parlaklık %.0f)",
+                        "AÇIK" if self._low_light_on else "KAPALI", self.meter.mean_luma)
+        return low_light
+
+    def _poll_hands(self, frame):
+        self.detection.submit(frame)
+        control = self.machine.state
+        latest = self.detection.poll()
+        if latest is not None:
+            self.hands = latest
+            control = self.machine.update(self.hands, (frame.shape[1], frame.shape[0]))
+            if control.mode_switch:  # 3 parmak: LIGHTING <-> ORB_PASS
+                control.mode_switch = False
+                set_orb_mode(self.orb, self.tracker, self.machine, not self.orb.enabled)
+                logger.info("Mod: %s (3 parmak)", "ORB PASS" if self.orb.enabled else "LIGHTING")
+                control = self.machine.state
+        if control.lantern or self.engine.lantern_level > 0.0:
+            control.lantern_color = theme_color(control) or (235, 245, 255)
+        return control
+
+    def _step_audio(self, control):
+        if not self.audio_on:
+            self.orb.set_audio(None, 0.0)
+            return None, None
+        audio_state = self.audio.get_state()
+        audio_now = time.perf_counter()
+        audio_step = audio_now - self.audio_dt_mark
+        audio_mod = self.audio_map.update(audio_state, len(control.regions), audio_step)
+        self.audio_dt_mark = audio_now
+        self.orb.set_audio(audio_state, audio_step, self.audio_map.style_name == "BEAT")
+        return audio_mod, audio_state
+
+    def _log_headless_state(self, control):
+        if control.locked != self._was_locked:
+            self._was_locked = control.locked
+            logger.info("Kilit: %s", "LOCKED" if self._was_locked else "ACTIVE")
+        if len(control.regions) != self._region_count:
+            self._region_count = len(control.regions)
+            logger.info("Bölge sayısı: %d" if self._region_count else "Bölge: tam ekran",
+                        *([self._region_count] if self._region_count else []))
+
+    def _draw_overlays(self, output, control, effect_dt, audio_state):
+        if self.show_skeleton:
+            for hand in self.hands:
+                self.tracker.draw(output, hand)
+        if self.recorder.update():
+            logger.info("Kayıt bitti: %s", self.recorder.last_path)
+        now = time.perf_counter()
+        instant = 1.0 / max(now - self._previous, 1e-6)
+        self._previous = now
+        self.fps = instant if self.fps == 0.0 else 0.9 * self.fps + 0.1 * instant
+
+        if self.show_hud:
+            draw_regions(output, control.regions, control.selected_region_idx,
+                         control.editing_region_id, control.moving_region_id,
+                         not control.orb_mode, control.resizing_region_id)
+            if not control.orb_mode and not control.lantern and not control.locked:
+                draw_region_toolbar(output, control)
+        self._draw_interaction_rings(output, control)
+        if self.show_skeleton:
+            self._draw_debug_overlays(output)
+        if self.audio_on:
+            self.audio_wave.update(effect_dt, audio_state)
+        if self.show_hud:
+            draw_hud(output, self.fps, control, self.vcam.active,
+                     audio_hud_text(self.audio, self.audio_map) if self.audio_on else "")
+            if self.audio_on:
+                self.audio_wave.draw(output)
+            notice = edit_notice(control) or self.machine.notice
+            if notice:
+                draw_notice(output, notice)
+        if self.recorder.active:
+            draw_rec(output, config.RECORD_SECONDS - self.recorder.elapsed)
+
+    @staticmethod
+    def _draw_interaction_rings(output, control):
+        if control.hover_point:
+            draw_hover(output, control.hover_point, control.hover_progress, control.hover_exit)
+        if control.hold_point:
+            draw_hold(output, control.hold_point, control.hold_progress, control.hold_label)
+        if control.clear_point:
+            draw_hold(output, control.clear_point, control.clear_progress, "CLEAR ALL", (60, 60, 255))
+        if control.wheel_center is not None:
+            draw_color_wheel(output, control)
+        if control.framing_roi:
+            draw_framing(output, control.framing_roi, control.framing_progress)
+        if control.lantern_ring_point:
+            draw_hold(output, control.lantern_ring_point, control.lantern_ring_progress, "LANTERN")
+        if control.three_point:
+            draw_hold(output, control.three_point, control.three_progress, "SWITCH MODE")
+
+    def _draw_debug_overlays(self, output):
+        for hand in self.hands:
+            draw_pose_label(output, hand)
+        if self.hands:
+            draw_debug_block(output, self.hands[0])
+        if self.audio_on:
+            draw_audio_debug(output, self.audio)
+        if self.orb.holder is not None:
+            holder = next((h for h in self.hands if h.hand_id == self.orb.holder), None)
+            if holder is not None:
+                draw_orb_speed(output, holder, config.ORB_THROW_SPEED_THRESHOLD)
+
+    def _show_preview(self, output, control):
+        self.help_window.update(self.orb.enabled)
+        preview = output
+        if self.show_hud:  # kamera karesinin altına, dışına eklenir
+            preview = append_shortcut_bar(output, shortcut_items(
+                control, self.audio_on, self.vcam.active, self.recorder.active, self.show_skeleton,
+                self.help_window.is_open, self.orb.particles.theme, self.plasma.enabled,
+                self.paint.has_strokes))
+        if self._window_shape != preview.shape:
+            if self._window_shape is None:
+                cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+                cv2.setMouseCallback(WINDOW, self.mouse)
+                height, width = preview.shape[:2]
+                fit_window(preview.shape, first_size(
+                    PREVIEW_WIDTH, PREVIEW_WIDTH * height / width, max(width, PREVIEW_WIDTH))[0])
+            else:
+                fit_window(preview.shape)
+            self._window_shape = preview.shape
+        cv2.imshow(WINDOW, preview)
+
+    def _handle_input(self, frame_size):
+        self.mouse.configure(self.show_hud and not self.orb.enabled, frame_size)
+        key_ex = cv2.waitKeyEx(1)
+        shift = shift_pressed()
+        preset_key, arrow = decode_preset_key(key_ex, shift), decode_arrow_key(key_ex, shift)
+        key = 0xFF if preset_key or arrow else key_ex & 0xFF
+        if preset_key:
+            slot, saving = preset_key
+            (self.save_slot if saving else self.load_slot)(slot, frame_size)
+        if key in (ESC, ENTER) and self.machine.finish_move():
+            key = 0xFF  # taşıma/boyutlandırma onaylandı; ESC uygulamayı kapatmasın
+        if key == ESC:
+            return False
+        if arrow and not self.orb.enabled:
+            self.machine.nudge_selected(*arrow, frame_size)
+        self._commands.dispatch(key, self.orb.enabled)
+        return cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) >= 1
+
+    def _step_frame(self):
+        frame = self.reader.read()
+        if frame is None:
+            logger.warning("Camera frame could not be read.")
+            return False
+        self._ensure_vcam(frame)
+        low_light = self._update_low_light(frame)
+        person_mask = self.segmenter.process(frame)
+        control = self._poll_hands(frame)
+        audio_mod, audio_state = self._step_audio(control)
+
+        effect_now = time.perf_counter()
+        effect_dt, self._last_effect = effect_now - self._last_effect, effect_now
+        output = render_scene(self.engine, self.orb, frame, control, self.hands, effect_dt,
+                              person_mask, low_light, audio_mod, audio_state,
+                              self.back_aura, self.plasma, self.paint)
+
+        # Yayına iskelet, seçim çerçevesi ve HUD çizilmeden önceki temiz kare gider.
+        if self.vcam.active:
+            self.want_vcam = self.vcam.send(output)
+        if self.headless and not self.want_vcam:
+            self.headless = False
+            logger.info("Normal önizleme moduyla devam ediliyor.")
+        if self.headless:
+            self._log_headless_state(control)
+            return True
+
+        self._draw_overlays(output, control, effect_dt, audio_state)
+        self._show_preview(output, control)
+        return self._handle_input((output.shape[1], output.shape[0]))
+
+    def run(self):
+        """Ana döngüyü çalıştırır ve çıkışta tüm kaynakları ExitStack ile güvenli biçimde kapatır."""
+        def request_stop(*_):
+            self.stop.set()
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+        previous_handler = signal.signal(signal.SIGINT, request_stop)
+        with contextlib.ExitStack() as stack:
+            stack.callback(cv2.destroyAllWindows)
+            stack.callback(self.segmenter.close)
+            stack.callback(self.tracker.close)
+            stack.callback(self.audio.stop)
+            stack.callback(self.recorder.wait)
+            stack.callback(self.recorder.stop)
+            stack.callback(self.detection.close)
+            stack.callback(self.camera.release)
+            stack.callback(self.reader.close)  # okuma bitmeden kamera bırakılmaz
+            stack.callback(self.vcam.close)
+            stack.callback(signal.signal, signal.SIGINT, previous_handler)
+
+            if self.args.preset:
+                self.load_slot(self.args.preset, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
+            if self.args.audio:
+                self.set_audio(True)  # presette ses kapalı olsa da
+            while not self.stop.is_set():
+                if not self._step_frame():
+                    break
+
+
 def main(argv=None):
     args = parse_args(argv)
+    configure_logging(getattr(args, "log_level", "INFO"))
     size = cli.RESOLUTIONS.get(args.resolution)
     if size and size != (config.FRAME_WIDTH, config.FRAME_HEIGHT):
         # Sabitler içe aktarırken hesaplanır; yarım ölçeklenmiş bir uygulama açılmaz.
         raise SystemExit("--resolution yalnızca 'python main.py' ile çalışır; main() için önce "
                          "KAMERA_WIDTH ve KAMERA_HEIGHT ayarlanmalı.")
     config.CAMERA_INDEX, config.AUDIO_SOURCE = args.camera, args.audio_source
-    headless = args.headless
-    want_vcam = args.virtual_cam or headless or config.VIRTUAL_CAM_ENABLED
-
-    camera = open_camera()
-    if not camera.isOpened():
-        camera.release()
-        raise SystemExit(f"Camera {config.CAMERA_INDEX} could not be opened.")
-
-    # Ctrl+C döngüyü kare sınırında durdurur; ikinci Ctrl+C zorla keser.
-    stop = threading.Event()
-
-    def request_stop(*_):
-        stop.set()
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-
-    previous_handler = signal.signal(signal.SIGINT, request_stop)
-
-    tracker = HandTracker()
-    segmenter = AsyncPersonSegmenter() if config.SEGMENTATION_ASYNC else PersonSegmenter()
-    recorder = LandmarkRecorder()
-    tracker.recorder = recorder
-    help_window = HelpWindow()
-    audio = AudioReactiveAnalyzer()
-    audio_map = AudioLightMapper()
-    audio_wave = AudioWaveVisualizer()
-    audio_on = False
-    audio_dt_mark = time.perf_counter()
-    engine = VirtualLightingEngine()
-    machine = GestureStateMachine()
-    mouse = RegionMouse(machine)
-    vcam = VirtualCamera()
-    detection = LatestFrameWorker(tracker.process)
-    hands = []
-    show_skeleton = True
-    show_hud = True
-    fps = 0.0
-    was_locked = None
-    region_count = 0
-    window_shape = None  # pencerenin ayarlandığı görüntü boyutu; None: pencere yok
-    reader = FrameReader(camera)
-    meter = LowLightMeter()
-    butterflies = ButterflyParticleSystem()
-    orb = LightOrbSystem()
-    back_aura = BackAuraSystem()
-    plasma = PlasmaArcSystem()
-    paint = LightPaintSystem()
-    low_light_on = False
-    set_orb_mode(orb, tracker, machine, args.orb)
-    previous = last_effect = time.perf_counter()
-
-    def set_audio(enabled):
-        nonlocal audio_on, audio_dt_mark
-        if enabled == audio_on:
-            return
-        audio_on = enabled
-        if enabled:
-            audio.start()
-            audio_dt_mark = time.perf_counter()
-        else:
-            audio.stop()
-
-    def set_preferences(particle_theme, audio_enabled, audio_style):
-        """Presetin ControlState dışında kalan tercihleri."""
-        butterflies.set_theme(particle_theme)
-        audio_map.set_style(audio_style)
-        set_audio(audio_enabled)
-
-    def report_preset(slot, result):
-        machine.notify(f"PRESET {slot} {result}")
-        print(f"Preset {slot}: {result}")
-
-    def save_slot(slot, frame_size):
-        scene = presets.capture_scene(machine.state, frame_size, butterflies.theme, audio_on,
-                                      audio_map.style_name)
-        try:
-            presets.save_preset(slot, scene)
-        except OSError as error:
-            print(f"UYARI: preset {slot} yazılamadı: {error}")
-            report_preset(slot, "SAVE FAILED")
-        else:
-            report_preset(slot, "SAVED")
-
-    def load_slot(slot, frame_size):
-        scene = presets.load_preset(slot)
-        if scene is None:
-            report_preset(slot, "INVALID" if os.path.exists(presets.preset_path(slot)) else "EMPTY")
-            return
-        before = (butterflies.theme, audio_on, audio_map.style_name)
-        values = {name: scene[name] for name in ("lights_off", "dimmer", "custom_rgb", "bokeh",
-                                                 "back_aura", "split_rim")}
-        values["mode_index"] = config.MODES.index(presets.mode_named(scene["mode_name"]))
-        # Etiket: basılı tutulan tuşun tekrarları geri alma yığınını doldurmaz.
-        machine.load_scene(values, presets.scene_regions(scene, frame_size), f"preset{slot}",
-                           lambda: set_preferences(*before))
-        set_preferences(scene["particle_theme"], scene["audio_on"], scene["audio_style"])
-        report_preset(slot, "LOADED")
-
-    try:
-        if args.preset:
-            load_slot(args.preset, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
-        if args.audio:
-            set_audio(True)  # presette ses kapalı olsa da
-        while not stop.is_set():
-            frame = reader.read()
-            if frame is None:
-                print("Camera frame could not be read.")
-                break
-
-            # Yayın, çıktı boyutuyla açılır.
-            if want_vcam and not vcam.active:
-                want_vcam = vcam.start(frame.shape[1], frame.shape[0])
-                if want_vcam and headless:
-                    print("Arka planda çalışıyor. Çıkmak için Ctrl+C.")
-
-            # El algılama ayrı iş parçacığındadır ve beklenmez: her karede en son
-            # hazır sonuç kullanılır.
-            low_light = meter.update(frame)
-            tracker.low_light_factor = low_light
-            if (low_light > config.LOW_LIGHT_ON) != low_light_on and (
-                low_light > config.LOW_LIGHT_ON or low_light < config.LOW_LIGHT_OFF
-            ):
-                low_light_on = low_light > config.LOW_LIGHT_ON
-                print(f"Düşük ışık modu: {'AÇIK' if low_light_on else 'KAPALI'} "
-                      f"(parlaklık {meter.mean_luma:.0f})")
-            detection.submit(frame)
-            person_mask = segmenter.process(frame)
-            control = machine.state
-            latest = detection.poll()
-            if latest is not None:
-                hands = latest
-                control = machine.update(hands, (frame.shape[1], frame.shape[0]))
-                if control.mode_switch:  # 3 parmak: LIGHTING <-> ORB_PASS
-                    control.mode_switch = False
-                    set_orb_mode(orb, tracker, machine, not orb.enabled)
-                    print(f"Mod: {'ORB PASS' if orb.enabled else 'LIGHTING'} (3 parmak)")
-                    control = machine.state
-            if control.lantern or engine.lantern_level > 0.0:
-                control.lantern_color = theme_color(control) or (235, 245, 255)
-            audio_mod = audio_state = None
-            if audio_on:
-                # Kilitsiz okuma: ses iş parçacığı beklenmez.
-                audio_state = audio.get_state()
-                audio_now = time.perf_counter()
-                audio_step = audio_now - audio_dt_mark
-                audio_mod = audio_map.update(audio_state, len(control.regions), audio_step)
-                audio_dt_mark = audio_now
-                orb.set_audio(audio_state, audio_step, audio_map.style_name == "BEAT")
-            else:
-                orb.set_audio(None, 0.0)
-            # Kelebekler ve ışık topu hem önizlemede hem yayında görünür.
-            effect_now = time.perf_counter()
-            effect_dt, last_effect = effect_now - last_effect, effect_now
-            output = render_scene(engine, orb, butterflies, frame, control, hands, effect_dt,
-                                  person_mask, low_light, audio_mod, audio_state, back_aura, plasma, paint)
-
-            # Yayına iskelet, seçim çerçevesi ve HUD çizilmeden önceki temiz kare gider.
-            if vcam.active:
-                want_vcam = vcam.send(output)
-
-            if headless and not want_vcam:
-                headless = False
-                print("Normal önizleme moduyla devam ediliyor.")
-            if headless:
-                # Ekranda HUD olmadığı için kilit durumu terminale yazılır.
-                if control.locked != was_locked:
-                    was_locked = control.locked
-                    print("Kilit: LOCKED" if was_locked else "Kilit: ACTIVE")
-                if len(control.regions) != region_count:
-                    region_count = len(control.regions)
-                    print(f"Bölge sayısı: {region_count}" if region_count else "Bölge: tam ekran")
-                continue
-
-            if show_skeleton:
-                for hand in hands:
-                    tracker.draw(output, hand)
-
-            if recorder.update():
-                print(f"Kayıt bitti: {recorder.last_path}")
-            now = time.perf_counter()
-            instant = 1.0 / max(now - previous, 1e-6)
-            previous = now
-            fps = instant if fps == 0.0 else 0.9 * fps + 0.1 * instant
-
-            if show_hud:
-                draw_regions(output, control.regions, control.selected_region_idx,
-                             control.editing_region_id, control.moving_region_id,
-                             not control.orb_mode, control.resizing_region_id)
-                if not control.orb_mode and not control.lantern and not control.locked:
-                    draw_region_toolbar(output, control)
-            if control.hover_point:
-                draw_hover(output, control.hover_point, control.hover_progress, control.hover_exit)
-            if control.hold_point:
-                draw_hold(output, control.hold_point, control.hold_progress, control.hold_label)
-            if control.clear_point:
-                draw_hold(output, control.clear_point, control.clear_progress, "CLEAR ALL",
-                          (60, 60, 255))
-            if control.wheel_center is not None:
-                draw_color_wheel(output, control)
-            if control.framing_roi:
-                draw_framing(output, control.framing_roi, control.framing_progress)
-            if control.lantern_ring_point:
-                draw_hold(output, control.lantern_ring_point, control.lantern_ring_progress, "LANTERN")
-            if control.three_point:
-                draw_hold(output, control.three_point, control.three_progress, "SWITCH MODE")
-            # Etiketler tekerlekten sonra çizilir, yoksa bitişik elinki altında kalır.
-            if show_skeleton:
-                for hand in hands:
-                    draw_pose_label(output, hand)
-            if show_skeleton and hands:
-                draw_debug_block(output, hands[0])
-            if show_skeleton and audio_on:
-                draw_audio_debug(output, audio)
-            if show_skeleton and orb.holder is not None:
-                holder = next((h for h in hands if h.hand_id == orb.holder), None)
-                if holder is not None:
-                    draw_orb_speed(output, holder, config.ORB_THROW_SPEED_THRESHOLD)
-            if audio_on:
-                audio_wave.update(effect_dt, audio_state)
-            if show_hud:
-                draw_hud(output, fps, control, vcam.active,
-                         audio_hud_text(audio, audio_map) if audio_on else "")
-                if audio_on:
-                    audio_wave.draw(output)  # H ile HUD gizlenince dalga da gizlenir
-                notice = edit_notice(control) or machine.notice
-                if notice:
-                    draw_notice(output, notice)
-            if recorder.active:
-                draw_rec(output, config.RECORD_SECONDS - recorder.elapsed)
-            help_window.update(orb.enabled)
-            preview = output
-            if show_hud:  # kamera karesinin altına, dışına eklenir
-                preview = append_shortcut_bar(output, shortcut_items(
-                    control, audio_on, vcam.active, recorder.active, show_skeleton,
-                    help_window.is_open, butterflies.theme, plasma.enabled,
-                    paint.has_strokes))
-            if window_shape != preview.shape:
-                if window_shape is None:
-                    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-                    cv2.setMouseCallback(WINDOW, mouse)
-                    height, width = preview.shape[:2]
-                    fit_window(preview.shape, first_size(
-                        PREVIEW_WIDTH, PREVIEW_WIDTH * height / width, max(width, PREVIEW_WIDTH))[0])
-                else:
-                    fit_window(preview.shape)
-                window_shape = preview.shape
-            cv2.imshow(WINDOW, preview)
-
-            mouse.configure(show_hud and not orb.enabled, (output.shape[1], output.shape[0]))
-            key_ex = cv2.waitKeyEx(1)
-            shift = shift_pressed()
-            preset_key, arrow = decode_preset_key(key_ex, shift), decode_arrow_key(key_ex, shift)
-            key = 0xFF if preset_key or arrow else key_ex & 0xFF
-            if preset_key:
-                slot, saving = preset_key
-                (save_slot if saving else load_slot)(slot, (output.shape[1], output.shape[0]))
-            if key in (ESC, ENTER) and machine.finish_move():
-                key = 0xFF  # taşıma/boyutlandırma onaylandı; ESC uygulamayı kapatmasın
-            if key == ESC:
-                break
-            if key in (ord("d"), ord("D")):
-                show_skeleton = not show_skeleton
-            if key in (ord("h"), ord("H")):
-                show_hud = not show_hud
-            if key in (ord("k"), ord("K"), ord("?")):
-                help_window.toggle(orb.enabled)
-            if key in (ord("e"), ord("E")):
-                print(f"Kisi arkasi katman: {machine.state.cycle_back_aura()}")
-            if key in (ord("q"), ord("Q")):
-                print(f"Plazma arki: {'ACIK' if plasma.toggle() else 'KAPALI'}")
-            if key in (ord("f"), ord("F")):
-                print(f"Arka plan bulanikligi: {machine.state.cycle_bokeh()}")
-            if key in (ord("g"), ord("G")):
-                machine.state.split_rim = not machine.state.split_rim
-                print(f"Cift renkli kenar isigi: {'ACIK' if machine.state.split_rim else 'KAPALI'}")
-            if key in (ord("m"), ord("M")):
-                set_audio(not audio_on)
-                print(f"Ses tepkili isik: {'ACIK' if audio_on else 'KAPALI'}")
-            if key in (ord("s"), ord("S")) and audio_on:
-                print(f"Ses kaynagi: {audio.toggle_source()}")
-                audio_dt_mark = time.perf_counter()
-            if key in (ord("a"), ord("A")) and audio_on:
-                print(f"Ses stili: {audio_map.cycle_style()}")
-            if key in (ord("b"), ord("B")):
-                if recorder.active:
-                    print(f"Kayıt durduruldu: {recorder.stop()}")
-                else:
-                    recorder.start()
-                    print(f"Kayıt başladı ({config.RECORD_SECONDS:.0f} sn)")
-            if key in (ord("t"), ord("T")):
-                set_orb_mode(orb, tracker, machine, not orb.enabled)
-                print(f"Mod: {'ORB PASS' if orb.enabled else 'LIGHTING'}")
-            elif orb.enabled:
-                # ORB_PASS: yalnızca top tuşları; aydınlatma tuşları (L kilit, Z, R, TAB, 0-9) yok sayılır.
-                if key in (ord("c"), ord("C")):
-                    orb.cycle_color()
-                elif key in (ord("x"), ord("X")):
-                    orb.clear()
-                    plasma.close()
-                    paint.clear()  # LIGHTING'de çizilip ekranda kalan izler
-                elif key in (ord("l"), ord("L")):
-                    orb.toggle_grip()
-            else:
-                if arrow:
-                    machine.nudge_selected(*arrow, (output.shape[1], output.shape[0]))
-                if key in (ord("n"), ord("N")):
-                    machine.cycle_mode()
-                if key in (ord("+"), ord("=")):
-                    machine.adjust_dimmer(0.10)
-                if key in (ord("-"), ord("_")):
-                    machine.adjust_dimmer(-0.10)
-                if key in (ord("p"), ord("P")):
-                    machine.notify(f"PARTICLES: {butterflies.cycle_theme()}")
-                if key in (ord("w"), ord("W")):
-                    print(f"Isikla cizim: {machine.state.cycle_paint()}")
-                if key in (ord("x"), ord("X")) and machine.state.painting:
-                    paint.clear()
-                if key in (ord("o"), ord("O")):
-                    machine.toggle_lights()
-                if key in (ord("l"), ord("L")):
-                    machine.toggle_lock()
-                if key == TAB:
-                    machine.cycle_region()
-                if key == ord("0"):
-                    machine.select_background()
-                if ord("1") <= key <= ord("9"):
-                    machine.select_region(key - ord("0"))
-                if key in (ord("z"), ord("Z")):
-                    machine.delete_region()
-                if key in (ord("r"), ord("R")):
-                    machine.clear_rois()
-                if key in (ord("u"), ord("U")):
-                    if machine.state.painting and paint.undo_stroke():
-                        machine.notify("UNDO STROKE")
-                    else:
-                        machine.undo()
-            if key in (ord("v"), ord("V")):
-                want_vcam = not vcam.active  # açma bir sonraki karede yapılır
-                if not want_vcam:
-                    vcam.close()
-            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-                break
-    finally:
-        signal.signal(signal.SIGINT, previous_handler)
-        vcam.close()
-        reader.close()  # okuma bitmeden kamera bırakılmaz
-        camera.release()
-        detection.close()
-        recorder.stop()
-        recorder.wait()
-        audio.stop()
-        tracker.close()
-        segmenter.close()
-        cv2.destroyAllWindows()
+    AppController(args).run()
 
 
 if __name__ == "__main__":

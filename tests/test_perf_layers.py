@@ -14,7 +14,7 @@ import pytest
 import config
 from audio import AudioState
 from detector import ControlState, HandState
-from effects import (BackAuraSystem, ButterflyParticleSystem, LightOrbSystem, LightPaintSystem,
+from effects import (BackAuraSystem, LightOrbSystem, LightPaintSystem, ParticleSystem,
                      PlasmaArcSystem)
 from lighting import VirtualLightingEngine
 from main import render_scene
@@ -92,19 +92,18 @@ def test_back_aura(mode, record_property):
 
 @pytest.mark.parametrize("theme", ["FIREFLY", "EMBERS", "SNOW"])
 def test_particles(theme, record_property):
-    particles = ButterflyParticleSystem(1)
+    particles = ParticleSystem(1)
     particles.set_theme(theme)
-    control = ControlState(butterfly=True, butterfly_origin=(W / 2, H / 2), flap_intensity=1.0,
-                           butterfly_tips=((0.44 * W, 0.47 * H), (0.56 * W, 0.47 * H)))
+    source = (W / 2, H / 2), ((0.44 * W, 0.47 * H), (0.56 * W, 0.47 * H))
     for _ in range(150):  # beş saniye: üretim ve sönme dengelenir
-        particles.update(DT, control)
+        particles.update(DT, source)
 
     def step(i, frame):
-        particles.update(DT, control)
+        particles.update(DT, source)
         particles.draw(frame)
 
     check(step, LAYER_LIMIT_MS, record_property)
-    assert particles.count > 0.6 * config.BUTTERFLY_MAX_COUNT
+    assert particles.count > 0.6 * config.PARTICLE_MAX_COUNT
 
 
 def test_plasma_arc_with_beats(record_property):
@@ -142,13 +141,13 @@ def test_dense_light_painting(mode, record_property):
 
 def test_heavy_combined_frame(record_property):
     """Ana döngünün çizim sırası: bulanıklık, çift kenar ışığı, neon dalga ve plazma arkı birlikte."""
-    engine, orb, particles = VirtualLightingEngine(), LightOrbSystem(), ButterflyParticleSystem(1)
+    engine, orb = VirtualLightingEngine(), LightOrbSystem()
     aura, arc, mask = BackAuraSystem(), PlasmaArcSystem(), person_mask()
     control = ControlState(bokeh="STRONG", split_rim=True, back_aura="WAVE")
     arc.toggle()
 
     def step(i, frame):
-        render_scene(engine, orb, particles, frame, control, two_hands(i), DT, person_mask=mask,
+        render_scene(engine, orb, frame, control, two_hands(i), DT, person_mask=mask,
                      audio_state=loud(i), back_aura=aura, plasma=arc)
 
     check(step, P95_LIMIT_MS, record_property)

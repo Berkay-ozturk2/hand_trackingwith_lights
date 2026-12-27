@@ -1,4 +1,4 @@
-"""Parçacık temaları (effects/butterfly.py) ve P tuşu: kamerasız testler."""
+"""Parçacık temaları (effects/particles.py) ve P tuşu: kamerasız testler."""
 import numpy as np
 import pytest
 
@@ -6,34 +6,30 @@ import config
 import hud
 import main
 from detector import ControlState, GestureStateMachine
-from effects import ButterflyParticleSystem
+from effects import ParticleSystem
 from test_shortcut_bar import Windows, run_main
 
 W, H, DT = config.FRAME_WIDTH, config.FRAME_HEIGHT, 1 / 30
-THEMES = ["BUTTERFLY", "FIREFLY", "EMBERS", "SNOW"]
+THEMES = ["FIREFLY", "EMBERS", "SNOW"]  # BUTTERFLY: kristal kelebekler, test_butterflies.py
+SOURCE = (640, 360), ((560, 340), (720, 340))
 
 
 def system(theme, seed=1):
-    particles = ButterflyParticleSystem(seed)
+    particles = ParticleSystem(seed)
     while particles.theme != theme:
         particles.cycle_theme()
     return particles
 
 
-def pose(active=True):
-    return ControlState(butterfly=active, butterfly_origin=(640, 360) if active else None,
-                        butterfly_tips=((560, 340), (720, 340)) if active else (), flap_intensity=0.7)
-
-
 def grown(theme, frames=30):
     particles = system(theme)
     for _ in range(frames):
-        particles.update(DT, pose())
+        particles.update(DT, SOURCE)
     return particles
 
 
 def test_default_theme_and_order():
-    particles = ButterflyParticleSystem()
+    particles = ParticleSystem()
     assert particles.theme == "BUTTERFLY"
     assert [particles.cycle_theme() for _ in range(4)] == ["FIREFLY", "EMBERS", "SNOW", "BUTTERFLY"]
 
@@ -51,13 +47,13 @@ def test_particles_spawn_and_are_drawn_near_the_hands(theme, value):
     assert columns.min() > 420 and columns.max() < 860
 
 
-@pytest.mark.parametrize("theme, direction", [("BUTTERFLY", -1), ("FIREFLY", -1), ("EMBERS", -1), ("SNOW", 1)])
+@pytest.mark.parametrize("theme, direction", [("FIREFLY", -1), ("EMBERS", -1), ("SNOW", 1)])
 def test_vertical_direction(theme, direction):
     particles = grown(theme, 10)
     count = particles.count
     before = particles._positions()[1].copy()
     for _ in range(15):  # yarım saniye, yeni üretim yok; hiçbir temanın ömrü dolmaz
-        particles.update(DT, pose(False))
+        particles.update(DT)
     moved = particles._positions()[1] - before
     assert particles.count == count > 0
     if theme == "FIREFLY":
@@ -70,10 +66,10 @@ def test_vertical_direction(theme, direction):
 def test_firefly_drifts_slowly_and_curves_and_pulses():
     particles = system("FIREFLY")
     while particles.count < 1:
-        particles.update(DT, pose())
+        particles.update(DT, SOURCE)
     path, light = [], []
     for _ in range(60):
-        particles.update(DT, pose(False))
+        particles.update(DT)
         xs, ys = particles._positions()
         path.append((float(xs[0]), float(ys[0])))
         frame = np.zeros((H, W, 3), np.uint8)
@@ -111,32 +107,38 @@ def test_colors_fit_the_theme():
 
 
 def test_theme_change_keeps_living_particles():
-    particles = grown("BUTTERFLY")
+    particles = grown("FIREFLY")
     count = particles.count
     particles.cycle_theme()
-    particles.update(DT, pose(False))
-    assert particles.count == count and set(particles._kind[:count]) == {0}
+    particles.update(DT)
+    assert particles.count == count and set(particles._kind[:count]) == {1}
     while particles.count == count:
-        particles.update(DT, pose())
+        particles.update(DT, SOURCE)
     particles.draw(np.zeros((H, W, 3), np.uint8))
-    assert set(particles._kind[:particles.count]) == {0, 1}
+    assert set(particles._kind[:particles.count]) == {1, 2}
 
 
 @pytest.mark.parametrize("theme", THEMES)
-def test_limits_edges_and_lights_off(theme):
+def test_limits_edges_and_clear(theme):
     particles = system(theme)
-    corner = ControlState(butterfly=True, butterfly_origin=(0, 0), butterfly_tips=((W, H),), flap_intensity=1.0)
+    corner = (0, 0), ((W, H),)
     frame = np.zeros((H, W, 3), np.uint8)
     for _ in range(200):
         particles.update(DT, corner)
         particles.draw(frame)  # kare kenarında hata vermez
-        assert particles.count <= config.BUTTERFLY_MAX_COUNT
+        assert particles.count <= config.PARTICLE_MAX_COUNT
     for _ in range(200):
-        particles.update(DT, pose(False))
+        particles.update(DT)
     assert particles.count == 0  # hepsi söner
-    corner.lights_off = True
-    particles.update(DT, corner)
+    for _ in range(10):
+        particles.update(DT, corner)
+    assert particles.count > 0
+    particles.clear()
     assert particles.count == 0
+
+
+def test_butterfly_theme_makes_no_particles():
+    assert grown("BUTTERFLY", 60).count == 0
 
 
 # --- Tuş, bildirim ve yardım -----------------------------------------------------------------------
@@ -149,8 +151,8 @@ def test_notify_shows_and_expires(clock):
     assert machine.notice == ""
 
 
-@pytest.mark.parametrize("args, expected", [([], ["PARTICLES: FIREFLY", "PARTICLES: EMBERS"]), (["--orb"], [])])
-def test_p_key_changes_theme_only_in_lighting(monkeypatch, args, expected):
+@pytest.mark.parametrize("args, expected", [(["--orb"], ["PARTICLES: FIREFLY", "PARTICLES: EMBERS"]), ([], [])])
+def test_p_key_changes_theme_only_in_orb_pass(monkeypatch, args, expected):
     notices, real = [], main.draw_notice
     monkeypatch.setattr(main, "draw_notice", lambda frame, text: (notices.append(text), real(frame, text)))
     run_main(monkeypatch, [ord("p"), ord("P"), 255], args, Windows())
@@ -159,14 +161,12 @@ def test_p_key_changes_theme_only_in_lighting(monkeypatch, args, expected):
 
 
 def test_help_and_bar_texts():
-    lines = hud.help_lines(False)
+    lines = hud.help_lines(True)
     text = " ".join((lines[0], *lines[1], lines[2], *lines[3]))
-    assert text.isascii() and "P: particles" in text and all(theme in text for theme in THEMES)
-    assert "P: particles" not in " ".join(hud.help_lines(True)[3])  # ORB PASS'te çalışmaz
-    for theme in THEMES:
-        assert theme.isascii()
-        labels = [t for group in hud.shortcut_items(ControlState(), particles=theme) for t, _ in group]
-        assert [t for t in labels if t.startswith("P:")] == (
-            [] if theme == "BUTTERFLY" else [f"P:{theme.capitalize()}"])
-        orb = [t for group in hud.shortcut_items(ControlState(orb_mode=True), particles=theme) for t, _ in group]
-        assert not [t for t in orb if t.startswith("P:")]
+    assert text.isascii() and "P: " in text and all(theme in text for theme in config.PARTICLE_THEMES)
+    assert "P: " not in " ".join(hud.help_lines(False)[3])  # LIGHTING'de çalışmaz
+    for theme in config.PARTICLE_THEMES:
+        for orb_mode in (True, False):
+            items = hud.shortcut_items(ControlState(orb_mode=orb_mode), particles=theme)
+            labels = [t for group in items for t, _ in group if t.startswith("P:")]
+            assert labels == ([f"P:{theme.capitalize()}"] if orb_mode and theme != "BUTTERFLY" else [])

@@ -1,68 +1,12 @@
-"""Bölge düğmeleri: güç (aç/kapa), şekil, taşıma, boyut ve X (sil); yerleşim, isabet testi ve çizim (yalnızca önizleme).
+"""Bölge düğmeleri: güç (aç/kapa), şekil, taşıma, boyut ve X (sil); çizim (yalnızca önizleme).
 
-Fareyle tutulan köşe ve kenar tutamaklarının yeri de buradadır."""
+Saf geometri (buttons, handles, layout, hit) gestures.geometry modülünden yeniden ihraç edilir."""
 import cv2
 
 import config
+from gestures.geometry import buttons, handles, hit, layout
 
-
-def buttons():
-    """Soldan sağa düğme tanımları: [(tür, değer, etiket)]."""
-    return [("toggle", None, "POWER"), ("shape", None, "SHAPE"), ("move", None, "MOVE"),
-            ("resize", None, "RESIZE"), ("close", None, "X")]
-
-
-def handles(bbox):
-    """Fare tutamakları: {(yatay, dikey): nokta}, önce dört köşe, sonra dört kenar ortası.
-
-    Yön -1 sol/üst, 1 sağ/alt kenarın kaydığını, 0 o eksenin değişmediğini söyler.
-    """
-    x1, y1, x2, y2 = bbox
-    xs, ys = {-1: x1, 0: (x1 + x2) // 2, 1: x2}, {-1: y1, 0: (y1 + y2) // 2, 1: y2}
-    corners = ((-1, -1), (1, -1), (-1, 1), (1, 1))
-    sides = ((-1, 0), (1, 0), (0, -1), (0, 1))
-    return {(across, down): (xs[across], ys[down]) for across, down in corners + sides}
-
-
-def layout(bbox, frame_size):
-    """Düğmelerin dikdörtgenleri: kutunun dışında, sağ kenarına hizalı ve kare içinde.
-
-    Sırasıyla üstü, altı ve yanları denenir. Hiçbirinde yer yoksa (kareyi kaplayan bölge) kutunun içinde,
-    alt ortada durur: numara etiketi ve köşe tutamakları orada da açık kalır.
-    """
-    width, height = frame_size
-    count, gap = len(buttons()), round(config.REGION_WIDGET_GAP)
-    size = min(round(config.REGION_WIDGET_SIZE), (width - (count - 1) * gap) // count, height)
-    offset, ceiling = round(config.REGION_WIDGET_OFFSET), round(config.REGION_WIDGET_TOP)
-    total = count * size + (count - 1) * gap
-    x1, y1, x2, y2 = bbox
-    above, below = y1 - offset - size, y2 + offset
-    left, side = x2 - total, max(y1, ceiling)
-    if above >= ceiling:
-        top = above
-    elif below + size <= height:
-        top = below
-    elif above >= 0:  # durum kapsülünün altına girebilir ama kutuyu örtmez
-        top = above
-    elif x2 + offset + total <= width:
-        left, top = x2 + offset, side
-    elif x1 - offset - total >= 0:
-        left, top = x1 - offset - total, side
-    else:
-        left, top = (x1 + x2 - total) // 2, y2 - offset - size
-    left = min(max(left, 0), max(width - total, 0))
-    top = min(max(top, 0), max(height - size, 0))
-    return [(left + i * (size + gap), top, left + i * (size + gap) + size, top + size)
-            for i in range(count)]
-
-
-def hit(rects, x, y):
-    """(x, y) noktasının düştüğü düğmenin sırası (parmak payıyla); yoksa None."""
-    margin = config.REGION_WIDGET_HIT_MARGIN
-    for idx, (x1, y1, x2, y2) in enumerate(rects):
-        if x1 - margin <= x <= x2 + margin and y1 - margin <= y <= y2 + margin:
-            return idx
-    return None
+__all__ = ["buttons", "draw", "handles", "hit", "layout"]
 
 
 def draw(frame, region, rects, hover_idx, hover_progress, fired_idx):
