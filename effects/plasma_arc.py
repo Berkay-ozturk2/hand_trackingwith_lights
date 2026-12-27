@@ -12,18 +12,13 @@ import numpy as np
 import config
 from detector import Gesture
 
-from .common import (TAU, add_light, draw_disc, draw_polyline, neon_light, shift_hue,
-                     theme_color)
+from .common import (TAU, BeatTracker, add_light, draw_disc, draw_polyline, neon_light, shift_hue,
+                     smoothstep as _ease, theme_color)
 
 _GLOW_SCALE = 4  # hale katmanı 1/4 çözünürlükte
 _STRANDS = 4  # ana hat + en çok 3 ikincil hat
 _LEVELS = 6  # orta nokta öteleme adımı: 2^6 parça
 _WHITE = np.array((255, 250, 240), np.float32)  # (B, G, R) beyaz-sıcak
-
-
-def _ease(t):
-    t = min(max(t, 0.0), 1.0)
-    return t * t * (3.0 - 2.0 * t)
 
 
 def _fractal(rng, count, levels):
@@ -75,7 +70,7 @@ class PlasmaArcSystem:
         self._reach = 1.0  # 1: normal mesafe, 0: kopma sınırı
         self._closeness = 0.0  # 1: eller bitişik
         self._bass = 0.0
-        self._beat_seen = None
+        self._beat = BeatTracker()
         self._colors = None  # (ana, ikincil) renk
         self._flicker = 1.0
         self._spark_debt = 0.0
@@ -210,9 +205,7 @@ class PlasmaArcSystem:
         live = audio is not None and audio.available
         bass = min(max(audio.bass, 0.0), 1.0) if live else 0.0
         self._bass += (bass - self._bass) * (1.0 - math.exp(-dt / config.PLASMA_BASS_TAU))
-        fresh = live and self._beat_seen is not None and audio.beat_id != self._beat_seen
-        self._beat_seen = audio.beat_id if live else None
-        return fresh
+        return self._beat.consume(audio)
 
     def _strike(self):
         """Yeni vuruş: anlık parlama ve ana hattan 2-4 yan çatal."""

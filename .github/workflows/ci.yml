@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      run_perf:
+        description: "Run performance budget benchmarks"
+        required: false
+        default: "false"
+        type: boolean
+
+jobs:
+  lint-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: .
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install runtime and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff mypy
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Type-check core interfaces with mypy
+        run: mypy app_config.py commands.py logging_setup.py virtual_cam.py effects/common.py effects/protocol.py gestures/geometry.py vision/worker.py
+
+      - name: Run headless functional test suite
+        run: pytest -m "not perf" -q --tb=short
+
+      - name: Run performance benchmarks (manual dispatch)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_perf }}
+        run: pytest -m perf -v --tb=short

@@ -6,6 +6,9 @@ Mikrofon yoksa, izin verilmezse veya cihaz koparsa hiçbir şey fırlatılmaz: d
 `nomic` olur ve ışıklar nötr kalır.
 """
 
+from __future__ import annotations
+
+import math
 import threading
 import time
 from collections import deque
@@ -288,25 +291,26 @@ class AudioReactiveAnalyzer:
 
     # --- Analiz --------------------------------------------------------------------------
 
-    def _reset_analysis(self):
+    def _reset_analysis(self) -> None:
         self._rate = 0
         self._history = deque()  # (süre, (seviye, bas, mid, tiz, *spektrum)) AGC penceresi
         self._history_seconds = 0.0
-        self._bass_recent = deque()  # (süre, normalize bas) vuruş ortalaması için
-        self._bass_recent_seconds = 0.0
+        self._flux_recent = deque()  # (süre, spectral flux) adaptif vuruş eşiği için
+        self._flux_recent_seconds = 0.0
+        self._prev_spec: np.ndarray | None = None
         self._smooth = np.zeros(4 + config.AUDIO_SPECTRUM_BANDS, np.float64)
         self._clock = 0.0  # akış zamanı (örneklerden), duvar saatinden bağımsız
         self._last_beat = -1e9
         self._beat_id = 0
 
-    def feed_samples(self, samples, samplerate):
+    def feed_samples(self, samples, samplerate: int) -> bool | None:
         """Bir örnek bloğunu analiz eder ve durumu günceller (callback dışında da çağrılabilir)."""
         x = np.asarray(samples, np.float32)
         if x.ndim > 1:
             x = x.mean(axis=1)
         n = x.size
         if n < _MIN_SAMPLES or samplerate <= 0:
-            return
+            return None
         self._rate = samplerate
         duration = n / float(samplerate)
         x = x - x.mean()
@@ -315,8 +319,11 @@ class AudioReactiveAnalyzer:
         self.rms = rms
         if rms < self.noise_floor:
             raw = np.zeros_like(self._smooth)
+            self._prev_spec = None
+            flux = 0.0
         else:
-            raw = np.concatenate(([rms], self._band_rms(x, samplerate)))
+            band_rms, flux = self._analyze_spectrum(x, samplerate)
+            raw = np.concatenate(([rms], band_rms))
             raw = np.maximum(raw - 0.5 * self.noise_floor, 0.0)
 
         # AGC: son AUDIO_AGC_SECONDS içindeki tepe değere göre normalize et.
@@ -330,7 +337,7 @@ class AudioReactiveAnalyzer:
         peak[4:] = np.maximum(peak[4:], config.AUDIO_SPECTRUM_SHARE * peak[4:].max())
         norm = np.clip(raw / np.maximum(peak, config.AUDIO_AGC_MIN_RANGE), 0.0, 1.0)
 
-        beat = self._detect_beat(norm[1], duration)
+        beat = self._detect_beat(float(norm[1]), float(norm[0]), flux, duration)
         self._clock += duration
 
         # Asimetrik yumuşatma; katsayı blok süresinden bağımsız olacak biçimde ölçeklenir.
@@ -349,16 +356,30 @@ class AudioReactiveAnalyzer:
         )
         return beat
 
-    def _band_rms(self, x, rate):
-        """Bas, mid, tiz ve ardından spektrum bantlarının RMS değerleri (tek FFT)."""
+    def _analyze_spectrum(self, x: np.ndarray, rate: int) -> tuple[np.ndarray, float]:
+        """Tek FFT ile bant RMS'lerini ve yarı-doğrultulmuş bant-sınırlı Spectral Flux'ı hesaplar."""
         n = x.size
-        window, edges, norm = self._window_for(n, rate)
-        power = np.abs(np.fft.rfft(x * window)) ** 2
-        return np.sqrt(np.array([
-            2.0 * power[lo:hi].sum() / norm for lo, hi in edges
-        ]))
+        window, edges, norm, flux_lo, flux_hi, flux_weights = self._window_for(n, rate)
+        mag = np.abs(np.fft.rfft(x * window))
+        power = mag * mag
+        band_rms = np.sqrt(np.array([2.0 * power[lo:hi].sum() / norm for lo, hi in edges]))
 
-    def _window_for(self, n, rate):
+        # Log-sıkıştırılmış yarı-doğrultulmuş Spectral Flux (Bello 2005 / Dixon 2006).
+        amp = mag[flux_lo:flux_hi] * math.sqrt(2.0 / norm)
+        spec_log = np.log1p(20.0 * amp)
+        if self._prev_spec is None or self._prev_spec.shape != spec_log.shape:
+            flux = float(np.dot(spec_log, flux_weights))
+        else:
+            flux = float(np.dot(np.maximum(spec_log - self._prev_spec, 0.0), flux_weights))
+        self._prev_spec = spec_log
+        return band_rms, flux
+
+    def _band_rms(self, x: np.ndarray, rate: int) -> np.ndarray:
+        """Bas, mid, tiz ve ardından spektrum bantlarının RMS değerleri (tek FFT)."""
+        band_rms, _ = self._analyze_spectrum(x, rate)
+        return band_rms
+
+    def _window_for(self, n: int, rate: int):
         key = (n, int(rate))
         cached = self._window_cache.get(key)
         if cached is None:
@@ -371,24 +392,38 @@ class AudioReactiveAnalyzer:
                 lo = int(np.searchsorted(freqs, low, side="left"))
                 hi = int(np.searchsorted(freqs, high, side="left"))
                 edges.append((lo, max(hi, lo + 1)))
-            cached = self._window_cache[key] = (window, edges, n * float(np.sum(window ** 2)))
+            # Spectral Flux bandı: 20-2000 Hz (bas kutuları 2x ağırlıklı).
+            flux_lo, bass_hi = edges[0]
+            flux_hi = edges[1][1]
+            weights = np.ones(max(flux_hi - flux_lo, 1), dtype=np.float64)
+            weights[: max(bass_hi - flux_lo, 0)] = 2.0
+            weights /= float(weights.sum())
+            cached = self._window_cache[key] = (
+                window, edges, n * float(np.sum(window ** 2)), flux_lo, flux_hi, weights,
+            )
         return cached
 
-    def _detect_beat(self, bass, duration):
-        """Bas, son ~1 sn ortalamasının belirgin üstüne çıkarsa ve bekleme dolduysa vuruş."""
-        recent = self._bass_recent
-        mean = (sum(v * d for d, v in recent) / self._bass_recent_seconds
-                if self._bass_recent_seconds > 0.0 else 0.0)
+    def _detect_beat(self, bass: float, level: float, flux: float, duration: float) -> bool:
+        """Adaptif Spectral Flux (mu + 1.5*sigma) vuruş algılama: sürekli bası eler, keskin atakları yakalar."""
+        recent = self._flux_recent
+        if self._flux_recent_seconds > 0.0:
+            mean = sum(v * d for d, v in recent) / self._flux_recent_seconds
+            var = sum(d * (v - mean) ** 2 for d, v in recent) / self._flux_recent_seconds
+            std = math.sqrt(max(var, 0.0))
+        else:
+            mean = std = 0.0
+        threshold = max(mean + 1.5 * std, config.AUDIO_BEAT_RATIO * mean, 0.035)
+        has_energy = bass > config.AUDIO_BEAT_MIN or level > config.AUDIO_BEAT_MIN
         beat = (
-            bass > config.AUDIO_BEAT_MIN
-            and bass > config.AUDIO_BEAT_RATIO * mean
+            has_energy
+            and flux > threshold
             and self._clock - self._last_beat >= config.AUDIO_BEAT_COOLDOWN
         )
         if beat:
             self._last_beat = self._clock
             self._beat_id += 1
-        recent.append((duration, float(bass)))
-        self._bass_recent_seconds += duration
-        while self._bass_recent_seconds - recent[0][0] >= config.AUDIO_BEAT_HISTORY:
-            self._bass_recent_seconds -= recent.popleft()[0]
+        recent.append((duration, float(flux)))
+        self._flux_recent_seconds += duration
+        while self._flux_recent_seconds - recent[0][0] >= config.AUDIO_BEAT_HISTORY:
+            self._flux_recent_seconds -= recent.popleft()[0]
         return beat

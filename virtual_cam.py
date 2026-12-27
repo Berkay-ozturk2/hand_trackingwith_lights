@@ -1,8 +1,12 @@
 """Sanal kamera çıkışı (pyvirtualcam). OpenCV'nin BGR karelerini doğrudan (veya RGB yedeğiyle) gönderir."""
 
+from __future__ import annotations
+
 import logging
+from typing import Any
 
 import cv2
+import numpy as np
 
 import config
 
@@ -10,15 +14,15 @@ logger = logging.getLogger(__name__)
 
 
 class VirtualCamera:
-    def __init__(self):
-        self._camera = None
-        self._bgr = False
+    def __init__(self) -> None:
+        self._camera: Any = None
+        self._bgr: bool = False
 
     @property
-    def active(self):
+    def active(self) -> bool:
         return self._camera is not None
 
-    def start(self, width, height):
+    def start(self, width: int, height: int) -> bool:
         """Yayını başlatır. Başaramazsa Türkçe uyarı yazar ve False döndürür."""
         try:
             import pyvirtualcam
@@ -48,7 +52,7 @@ class VirtualCamera:
                     self._camera.device, width, height, "BGR" if self._bgr else "RGB")
         return True
 
-    def send(self, frame):
+    def send(self, frame: np.ndarray) -> bool:
         """BGR kareyi gönderir. Yayın koparsa kapatır ve False döndürür."""
         # Önizleme ayna görüntüsüdür; karşı taraf gerçek webcam gibi düz görmeli.
         if config.MIRROR != config.VIRTUAL_CAM_MIRROR:
@@ -62,7 +66,7 @@ class VirtualCamera:
             return False
         return True
 
-    def close(self):
+    def close(self) -> None:
         if self._camera is None:
             return
         camera, self._camera = self._camera, None

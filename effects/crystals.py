@@ -7,7 +7,7 @@ import numpy as np
 
 import config
 
-from .common import TAU
+from .common import TAU, smoothstep
 
 _FACETS = {
     4: ([[0, 1, 2], [0, 2, 3]],),
@@ -330,8 +330,7 @@ class CrystalSwarm:
 
     @staticmethod
     def _smooth(x):
-        x = np.clip(x, 0.0, 1.0)
-        return x * x * (3.0 - 2.0 * x)
+        return smoothstep(x)
 
     def _update_tornado(self, dt, target, frame_size, bass, new_beat, hand_vel=None, top=None):
         cfg = config

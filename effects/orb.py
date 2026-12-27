@@ -12,7 +12,7 @@ import config
 from detector import OPEN_POSES, THUMB_TIP, Gesture, is_butterfly
 
 from .butterfly import CrystalButterflyFlock
-from .common import TAU, _bake_glow, theme_color
+from .common import TAU, BeatTracker, _bake_glow, theme_color
 from .crystals import CrystalSwarm
 from .particles import ParticleSystem
 
@@ -103,10 +103,9 @@ class LightOrbSystem:
         self._vortex_hand = None
         self._gather_hand = None
         self._swarm_audio = (0.0, False)  # (bas, yeni vuruş): set_audio doldurur, update tüketir
-        self._swarm_beat_id = None  # fiziğin gördüğü son beat_id
+        self._beat = BeatTracker()
         self._audio_live = False
         self._audio_cool = 0.0
-        self._audio_beat_id = None
         # Kelebek pozu: BUTTERFLY temasında kristal kelebekler, diğer temalarda parçacıklar çıkar
         self.butterflies = CrystalButterflyFlock()
         self.particles = ParticleSystem()  # P tuşunun teması da burada tutulur
@@ -140,21 +139,16 @@ class LightOrbSystem:
         if audio is None or not audio.available:
             # M kapandı / ses yok: kristal fiziği aynı karede nötre döner.
             self._audio_live = False
-            self._audio_beat_id = None
-            self._swarm_beat_id = None
+            self._beat.reset()
             self._swarm_audio = (0.0, False)
             return
         self._audio_live = True
-        beat_id = audio.beat_id
         # Kristal/hortum fiziği: aynı karenin sesi update()'ten önce burada hazırlanır (draw'a
         # bağlı değil). Yeni vuruş yalnızca beat_id değişince üretilir ve update tüketene kadar
         # bekler; aynı beat_id ile tekrar tetiklenmez, SWARM <-> TORNADO geçişinde kaybolmaz.
         pending = self._swarm_audio[1]
-        new_beat = self._swarm_beat_id is not None and beat_id != self._swarm_beat_id
-        self._swarm_beat_id = beat_id
-        self._swarm_audio = (float(audio.bass), bool(pending or new_beat))
-        fresh = self._audio_beat_id is not None and beat_id != self._audio_beat_id
-        self._audio_beat_id = beat_id
+        fresh = self._beat.consume(audio)
+        self._swarm_audio = (float(audio.bass), bool(pending or fresh))
         if fresh and self.enabled and self._audio_cool <= 0.0 and self.state is not OrbState.OFF:
             self._audio_cool = config.AUDIO_ORB_COLOR_COOLDOWN
             self.cycle_color(from_nearest=True)

@@ -1,12 +1,18 @@
 """Saf bölge, çubuk ve renk tekeri geometrisi (UI/OpenCV bağımlılığı yoktur)."""
 
+from __future__ import annotations
+
 import colorsys
 import math
+from typing import Any
 
 import config
 
+BBox = tuple[int, int, int, int]
+FrameSize = tuple[int, int]
 
-def buttons():
+
+def buttons() -> list[tuple[str, None, str]]:
     """Soldan sağa düğme tanımları: [(tür, değer, etiket)]."""
     return [
         ("toggle", None, "POWER"),
@@ -17,7 +23,7 @@ def buttons():
     ]
 
 
-def handles(bbox):
+def handles(bbox: BBox) -> dict[tuple[int, int], tuple[int, int]]:
     """Fare tutamakları: {(yatay, dikey): nokta}, önce dört köşe, sonra dört kenar ortası.
 
     Yön -1 sol/üst, 1 sağ/alt kenarın kaydığını, 0 o eksenin değişmediğini söyler.
@@ -29,7 +35,7 @@ def handles(bbox):
     return {(across, down): (xs[across], ys[down]) for across, down in corners + sides}
 
 
-def layout(bbox, frame_size):
+def layout(bbox: BBox, frame_size: FrameSize) -> list[BBox]:
     """Düğmelerin dikdörtgenleri: kutunun dışında, sağ kenarına hizalı ve kare içinde.
 
     Sırasıyla üstü, altı ve yanları denenir. Hiçbirinde yer yoksa (kareyi kaplayan bölge) kutunun içinde,
@@ -63,7 +69,7 @@ def layout(bbox, frame_size):
     ]
 
 
-def hit(rects, x, y):
+def hit(rects: list[BBox] | tuple[BBox, ...], x: float, y: float) -> int | None:
     """(x, y) noktasının düştüğü düğmenin sırası (parmak payıyla); yoksa None."""
     margin = config.REGION_WIDGET_HIT_MARGIN
     for idx, (x1, y1, x2, y2) in enumerate(rects):
@@ -72,7 +78,7 @@ def hit(rects, x, y):
     return None
 
 
-def pick_wheel_color(dx, dy, radius=None):
+def pick_wheel_color(dx: float, dy: float, radius: float | None = None) -> tuple[int, int, int] | None:
     """Merkeze göre (dx, dy) noktasının (R, G, B) rengi; tekerlek dışında None."""
     if radius is None:
         radius = config.WHEEL_RADIUS
@@ -85,7 +91,7 @@ def pick_wheel_color(dx, dy, radius=None):
     return tuple(round(value * 255) for value in colorsys.hsv_to_rgb(hue, saturation, 1.0))
 
 
-def contains(region, x, y, margin=0):
+def contains(region: Any, x: float, y: float, margin: float = 0) -> bool:
     """Nokta bölgenin (şekline göre, margin piksel paylı) içinde mi?"""
     x1, y1, x2, y2 = region.bbox
     if region.shape == "ellipse":
@@ -95,7 +101,7 @@ def contains(region, x, y, margin=0):
     return x1 - margin <= x <= x2 + margin and y1 - margin <= y <= y2 + margin
 
 
-def shift_inside(bbox, frame_size):
+def shift_inside(bbox: tuple[float, float, float, float], frame_size: FrameSize) -> tuple[float, float, float, float]:
     """bbox'ı boyutunu koruyarak kare içine kaydırır."""
     x1, y1, x2, y2 = bbox
     dx = max(-x1, 0) + min(frame_size[0] - 1 - x2, 0)
@@ -120,7 +126,7 @@ def scaled_size(bbox, size, scale, frame_size):
     return size[0] * scale, size[1] * scale
 
 
-def resized(bbox, width, height, frame_size):
+def resized(bbox: BBox, width: float, height: float, frame_size: FrameSize) -> BBox:
     """bbox'a merkezinden yeni genişlik ve yükseklik verir; iki eksen ayrı kırpılır.
 
     Merkez piksel piksel aynı kalır: kare kenarına dayanan kutu yana itilmez, büyümesi durur.

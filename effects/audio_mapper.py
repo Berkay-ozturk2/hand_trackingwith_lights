@@ -5,6 +5,7 @@ from typing import NamedTuple
 import numpy as np
 
 import config
+from .common import BeatTracker
 
 
 class AudioMod(NamedTuple):
@@ -28,7 +29,7 @@ class AudioLightMapper:
         self.style = 0
         self._palette_index = 0
         self._color = np.array(config.AUDIO_PALETTE[0], np.float32)
-        self._beat_seen = None
+        self._beat = BeatTracker()
         self._flash = 0.0
 
     @property
@@ -49,14 +50,11 @@ class AudioLightMapper:
     def update(self, state, region_count, dt):
         """Ses durumundan kare için AudioMod üretir. Mikrofon verisi yoksa nötr (None) döner."""
         if not state.available:
-            self._beat_seen = state.beat_id
+            self._beat.reset()
             self._flash = 0.0
             return None
         name = self.style_name
-        if self._beat_seen is None:
-            self._beat_seen = state.beat_id
-        new_beat = state.beat_id != self._beat_seen
-        self._beat_seen = state.beat_id
+        new_beat = self._beat.consume(state)
         self._flash = max(self._flash - config.AUDIO_FLASH_DECAY * dt, 0.0)
 
         color = None

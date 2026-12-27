@@ -1,18 +1,63 @@
-"""Efekt modüllerinin ortak sabitleri ve yardımcıları."""
+"""Efekt modüllerinin ortak sabitleri, tip güvenli matematik yardımcıları ve vuruş izleyicisi."""
+
+from __future__ import annotations
 
 import colorsys
 import math
+from typing import Any
 
 import cv2
 import numpy as np
 
 import config
 
-TAU = 2.0 * math.pi
-_SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
+TAU: float = 2.0 * math.pi
+_SHIFT: int = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
 
 
-def _vivid(bgr):
+def smoothstep(x: Any) -> Any:
+    """Hermite smoothstep (3x² - 2x³): hem skaler float hem NumPy dizisi destekler."""
+    if isinstance(x, (int, float)):
+        t = 0.0 if x <= 0.0 else (1.0 if x >= 1.0 else float(x))
+        return t * t * (3.0 - 2.0 * t)
+    t = np.clip(x, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def exp_alpha(dt: float, tau: float) -> float:
+    """Üstel EMA adım katsayısı: 1 - exp(-dt / tau)."""
+    return 1.0 - math.exp(-dt / tau)
+
+
+class BeatTracker:
+    """Kareler arası yeni ses vuruşunu (AudioState.beat_id değişimi) tek merkezden izler.
+
+    Ses kesildiğinde (None veya available=False) sıfırlanır; ses geri geldiğinde eski sayaçtan
+    sahte vuruş üretmez.
+    """
+
+    def __init__(self, *, monotonic: bool = False) -> None:
+        self._seen: int | None = None
+        self._monotonic = monotonic
+
+    def reset(self) -> None:
+        self._seen = None
+
+    def consume(self, audio: Any) -> bool:
+        """Bu karede yeni bir vuruş oluştuysa True döndürür."""
+        if audio is None or not audio.available:
+            self._seen = None
+            return False
+        beat_id = audio.beat_id
+        if self._seen is None:
+            self._seen = beat_id
+            return False
+        is_new = beat_id > self._seen if self._monotonic else beat_id != self._seen
+        self._seen = beat_id
+        return is_new
+
+
+def _vivid(bgr: tuple[int, int, int]) -> tuple[int, int, int]:
     """Rengi canlılaştırır (doygunluk ve parlaklık yükseltilir)."""
     hsv = cv2.cvtColor(np.uint8([[bgr]]), cv2.COLOR_BGR2HSV)[0, 0].astype(np.int32)
     hsv[1] = max(hsv[1], 170)
@@ -20,7 +65,7 @@ def _vivid(bgr):
     return tuple(int(c) for c in cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0])
 
 
-def theme_color(control):
+def theme_color(control: Any) -> tuple[int, int, int] | None:
     """Seçili ışık renginden canlı efekt rengi (B, G, R); renk belirsizse None (doğal ışık gibi)."""
     region = control.selected
     custom = (region or control).custom_rgb
@@ -33,14 +78,14 @@ def theme_color(control):
     return _vivid(tuple(int(v) for v in rim))
 
 
-def shift_hue(bgr, turn):
+def shift_hue(bgr: tuple[int, int, int] | np.ndarray, turn: float) -> np.ndarray:
     """(B, G, R) rengin tonunu `turn` tam tur kadar kaydırır."""
     h, s, v = colorsys.rgb_to_hsv(*(float(c) / 255.0 for c in reversed(bgr)))
     rgb = colorsys.hsv_to_rgb((h + turn) % 1.0, s, v)
     return np.array(rgb[::-1], np.float32) * 255.0
 
 
-def spectrum_of(audio):
+def spectrum_of(audio: Any) -> np.ndarray:
     """16 bant; AudioState'te spektrum yoksa bas/mid/tiz değerlerinden türetilir."""
     bands = config.AUDIO_SPECTRUM_BANDS
     if len(audio.spectrum) == bands:
@@ -50,21 +95,41 @@ def spectrum_of(audio):
                      (audio.bass, audio.mid, audio.treble)).astype(np.float32)
 
 
-def draw_polyline(layer, points, color, thickness, line_type=cv2.LINE_AA):
+def draw_polyline(
+    layer: np.ndarray,
+    points: np.ndarray,
+    color: np.ndarray | tuple[float, float, float],
+    thickness: float,
+    line_type: int = cv2.LINE_AA,
+) -> None:
     """(N, 2) noktalardan alt piksel hassasiyetli çizgi; kalınlık piksel, en az 1."""
-    points = np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(layer, [points], False, np.clip(color, 0, 255).tolist(),
+    pts = np.round(points * (1 << _SHIFT)).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(layer, [pts], False, np.clip(color, 0, 255).tolist(),
                   max(1, round(thickness)), line_type, _SHIFT)
 
 
-def draw_disc(layer, center, radius, color, line_type=cv2.LINE_AA):
+def draw_disc(
+    layer: np.ndarray,
+    center: tuple[float, float] | np.ndarray,
+    radius: float,
+    color: np.ndarray | tuple[float, float, float],
+    line_type: int = cv2.LINE_AA,
+) -> None:
     """Alt piksel hassasiyetli dolu daire."""
     unit = 1 << _SHIFT
     cv2.circle(layer, tuple(int(round(v * unit)) for v in center), max(int(radius * unit), unit),
                np.clip(color, 0, 255).tolist(), -1, line_type, _SHIFT)
 
 
-def neon_light(sharp, small, sigma, gain, shade, light_dst=None, keep_dst=None):
+def neon_light(
+    sharp: np.ndarray,
+    small: np.ndarray,
+    sigma: float,
+    gain: float,
+    shade: float,
+    light_dst: np.ndarray | None = None,
+    keep_dst: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Keskin katman ile küçültülmüş hale katmanından (ışık, zemin payı) üretir; add_light ile eklenir.
 
     Zemin ışığın altında en çok `shade` oranında kısılır: neon parlak duvarda beyaza boğulmaz.
@@ -81,16 +146,16 @@ def neon_light(sharp, small, sigma, gain, shade, light_dst=None, keep_dst=None):
     return light, keep
 
 
-def add_light(area, light, keep):
+def add_light(area: np.ndarray, light: np.ndarray, keep: np.ndarray) -> None:
     """neon_light() katmanını kare parçasına yerinde (ek bellek ayırmadan) ekler."""
     cv2.multiply(area, keep, dst=area, scale=1.0 / 255.0)
     cv2.add(area, light, dst=area)
 
 
-def _bake_glow(radius, profile):
+def _bake_glow(radius: float, profile: Any) -> np.ndarray:
     """(2r+1, 2r+1) 3 kanallı uint8 radyal parlama; profile(d) 0..1, d = merkezden uzaklık / r."""
-    radius = max(int(radius), 2)
-    axis = np.arange(-radius, radius + 1, dtype=np.float32) / radius
+    r = max(int(radius), 2)
+    axis = np.arange(-r, r + 1, dtype=np.float32) / r
     dist = np.sqrt(axis[None, :] ** 2 + axis[:, None] ** 2)
     alpha = np.clip(profile(dist), 0.0, 1.0)
     alpha[dist > 1.0] = 0.0

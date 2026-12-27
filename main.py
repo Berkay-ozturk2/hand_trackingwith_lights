@@ -40,6 +40,7 @@ import cv2
 
 import config
 import presets
+from app_config import AppConfig
 from commands import ENTER, ESC, TAB, build_command_registry
 from logging_setup import configure_logging
 
@@ -377,10 +378,11 @@ def parse_args(argv=None):
 class AppController:
     """Kamera döngüsünün yaşam döngüsünü, alt sistemlerini, önizlemesini ve komutlarını yönetir."""
 
-    def __init__(self, args):
+    def __init__(self, args, app_config: AppConfig | None = None):
         self.args = args
+        self.cfg = app_config or AppConfig.from_args(args)
         self.headless = args.headless
-        self.want_vcam = args.virtual_cam or self.headless or config.VIRTUAL_CAM_ENABLED
+        self.want_vcam = self.cfg.camera.virtual_cam_enabled
         self.stop = threading.Event()
 
         self.camera = open_camera()

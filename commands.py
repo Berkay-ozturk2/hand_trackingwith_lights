@@ -1,8 +1,12 @@
 """Tek kaynaklı klavye komut kaydı (CommandRegistry) ve yardım penceresi kısayol metinleri."""
 
-ESC = 27
-ENTER = 13
-TAB = 9
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable
+
+ESC: int = 27
+ENTER: int = 13
+TAB: int = 9
 
 # Yardım penceresi tuş satırları (ASCII; hud.py buradan okur).
 ORB_KEY_HELP = (
@@ -37,7 +41,7 @@ LIGHT_KEY_HELP = (
 )
 
 
-def _key_codes(keys):
+def _key_codes(keys: str | int | Iterable[str | int]) -> tuple[int, ...]:
     """'dD', (TAB,), veya [ord('1')..ord('9')] girdilerini tam sayı tuş kodlarına çevirir."""
     if isinstance(keys, str):
         return tuple(ord(ch) for ch in keys)
@@ -49,16 +53,16 @@ def _key_codes(keys):
 class CommandRegistry:
     """Mod-farkındalı O(1) klavye komut dağıtıcısı ('any', 'orb', 'lighting')."""
 
-    def __init__(self):
-        self._tables = {"any": {}, "orb": {}, "lighting": {}}
+    def __init__(self) -> None:
+        self._tables: dict[str, dict[int, Callable[[], Any]]] = {"any": {}, "orb": {}, "lighting": {}}
 
-    def register(self, keys, handler, mode="any"):
+    def register(self, keys: str | int | Iterable[str | int], handler: Callable[[], Any], mode: str = "any") -> None:
         """Verilen tuş kodlarını ilgili mod tablosuna bağlar."""
         table = self._tables[mode]
         for code in _key_codes(keys):
             table[code] = handler
 
-    def dispatch(self, key, orb_mode):
+    def dispatch(self, key: int, orb_mode: bool) -> bool:
         """Tuşu önce genel ('any'), yoksa aktif mod ('orb' / 'lighting') tablosunda çalıştırır."""
         handler = self._tables["any"].get(key)
         if handler is None:
@@ -69,7 +73,7 @@ class CommandRegistry:
         return True
 
 
-def build_command_registry(app):
+def build_command_registry(app: Any) -> CommandRegistry:
     """AppController için tüm klavye kısayollarını deklaratif olarak kaydeder."""
     reg = CommandRegistry()
 

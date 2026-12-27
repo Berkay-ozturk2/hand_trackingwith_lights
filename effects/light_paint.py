@@ -13,18 +13,14 @@ import numpy as np
 import config
 from detector import Gesture
 
-from .common import TAU, add_light, draw_disc, draw_polyline, neon_light, theme_color
+from .common import (TAU, BeatTracker, add_light, draw_disc, draw_polyline, neon_light,
+                     smoothstep as _ease, theme_color)
 
 _INDEX_TIP = 8
 _GLOW_SCALE = 4  # hale katmanı 1/4 çözünürlükte (plazma arkıyla aynı)
 _FADE_STEPS = 16  # sönme bu kadar parlaklık kademesiyle çizilir
 _DECIMATE_PX = 10.0  # sık noktalarda kalın çizgi segment patlamasını önler; 1 Chaikin geçişi ~5 px aralık verir
 _WHITE = np.array((255, 250, 240), np.float32)  # (B, G, R) beyaz-sıcak
-
-
-def _ease(t):
-    t = np.clip(t, 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
 
 
 def _decimate(points, min_step):
@@ -88,7 +84,7 @@ class LightPaintSystem:
         self._time = 0.0
         self._fade_clock = 0.0  # yalnızca FADE'de ilerler: HOLD'a geçince izler olduğu gibi donar
         self._palette = 0
-        self._beat_seen = None
+        self._beat = BeatTracker()
         self._rays = np.zeros((5, 2))  # uçtaki kıvılcımın (açı, boy) ışınları
         self._version = 0  # biten çizgiler değişince artar
         self._cache = None  # (anahtar, biten HOLD çizgilerinin hazır katmanı)
@@ -227,12 +223,8 @@ class LightPaintSystem:
 
     def _update_beat(self, dt, audio):
         self.flash *= math.exp(-dt / config.PAINT_FLASH_TAU)
-        if audio is None or not audio.available:
-            self._beat_seen = None
-            return
-        if self._beat_seen is not None and audio.beat_id != self._beat_seen:
+        if self._beat.consume(audio):
             self.flash = 1.0
-        self._beat_seen = audio.beat_id
 
     # ---- Çizim ----
 

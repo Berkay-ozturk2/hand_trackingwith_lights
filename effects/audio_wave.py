@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 import config
-from .common import TAU, spectrum_of
+from .common import TAU, BeatTracker, smoothstep as _ease, spectrum_of
 
 _SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
 _HORIZON = np.array((255, 215, 150), np.float32)  # sessizlik çizgisi, (B, G, R)
@@ -33,11 +33,6 @@ FAMILIES = (  # arkadan öne: bas, mid, tiz
     WaveFamily((255, 245, 175), 0.19, 4.2, 4.4, 1.1, 5, slice(11, 16)),
 )
 _MAX_HEIGHT = 0.38  # vuruş gerilimiyle bile aşılmaz; hale kutunun içinde kalır
-
-
-def _ease(t):
-    t = np.clip(t, 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
 
 
 def draw_line(layer, x, y, color, thickness=1):
@@ -98,7 +93,7 @@ class AudioWaveVisualizer:
         self._phase = np.array((0.0, 2.1, 4.2))
         self._time = 0.0
         self._pulse = 0.0
-        self._beat_seen = None
+        self._beat = BeatTracker()
         self._size = None
 
     def update(self, dt, audio=None):
@@ -108,14 +103,13 @@ class AudioWaveVisualizer:
         levels, loudness = np.zeros_like(self.levels), 0.0
         spectrum = np.zeros_like(self._spectrum)
         if audio is None or not audio.available:
-            self._beat_seen = None  # ses geri gelince eski sayaçtan sahte vuruş doğmasın
+            self._beat.reset()  # ses geri gelince eski sayaçtan sahte vuruş doğmasın
         else:
             levels[:] = np.clip((audio.bass, audio.mid, audio.treble), 0.0, 1.0)
             loudness = min(max(audio.level, 0.0), 1.0)
             spectrum[:] = spectrum_of(audio)
-            if self._beat_seen is not None and audio.beat_id != self._beat_seen:
+            if self._beat.consume(audio):
                 self._pulse = 1.0
-            self._beat_seen = audio.beat_id
         rise = 1.0 - math.exp(-dt / config.AUDIO_WAVE_RISE_TAU)
         fall = 1.0 - math.exp(-dt / config.AUDIO_WAVE_FALL_TAU)
         self.levels += np.where(levels > self.levels, rise, fall) * (levels - self.levels)

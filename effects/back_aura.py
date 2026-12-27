@@ -12,7 +12,7 @@ import numpy as np
 
 import config
 from .audio_wave import FAMILIES, draw_family, draw_line
-from .common import TAU, shift_hue, spectrum_of, theme_color
+from .common import TAU, BeatTracker, shift_hue, spectrum_of, theme_color
 
 _KERNEL = np.ones((3, 3), np.uint8)
 _SHIFT = 4  # cv2 çizimlerinde alt piksel hassasiyeti (1/16)
@@ -44,7 +44,7 @@ class BackAuraSystem:
         self._phase = np.array((0.0, 2.1, 4.2))  # dalga ailelerinin akışı
         self._time = 0.0
         self._flash = 0.0
-        self._beat_seen = None
+        self._beat = BeatTracker(monotonic=True)
         self._drive = np.zeros(3 + _BANDS, np.float32)  # bas, mid, tiz, spektrum
         self._full = None
         self._taper_cache = None  # ((height, width), taper_bgr)
@@ -80,15 +80,14 @@ class BackAuraSystem:
         self._flash *= math.exp(-dt * config.AUDIO_FLASH_DECAY)
         goal = np.zeros_like(self._drive)
         if audio is None or not audio.available:
-            self._beat_seen = None  # ses geri gelince eski sayaçla farktan sahte vuruş doğmasın
+            self._beat.reset()  # ses geri gelince eski sayaçla farktan sahte vuruş doğmasın
         else:
             goal[:3] = audio.bass, audio.mid, audio.treble
             goal[3:] = spectrum_of(audio)
-            if self._beat_seen is not None and audio.beat_id > self._beat_seen:
+            if self._beat.consume(audio):
                 self._flash = 1.0
                 if mode == "AURA":
                     self.rings.append(0.0)
-            self._beat_seen = audio.beat_id
         self._drive += (1.0 - math.exp(-dt / config.BACK_AURA_AUDIO_TAU)) * (goal - self._drive)
 
     def _track_person(self, dt, person_mask):
